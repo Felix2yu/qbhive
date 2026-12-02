@@ -403,16 +403,18 @@ func (m *Manager) ScanNow() {
 	}
 
 	mode := c.Mode
-	capN := c.MaxPerRound
-	if capN <= 0 {
-		capN = 20
+	configuredCap := c.MaxPerRound
+	if configuredCap <= 0 {
+		configuredCap = 20
 	}
+	capN := configuredCap
+	queued := -1 // -1 表示 notify 档不受名额闸门约束
 
 	// 名额闸门：回收的唯一收益是把活动下载名额让给排队任务。queuedDL 就是
 	// 「在等名额」的任务，一条都没有时暂停/下沉都是空操作，只会白打标、白刷审计。
 	// notify 档是只读信息，不受闸门影响。
 	if mode != models.StalledModeNotify {
-		queued := 0
+		queued = 0
 		for _, t := range list {
 			if t.State == "queuedDL" {
 				queued++
@@ -467,12 +469,12 @@ func (m *Manager) ScanNow() {
 	}
 
 	if overCap > 0 {
-		m.notifyOverCap(now, len(cands), capN, overCap, c)
+		m.notifyOverCap(now, len(cands), configuredCap, capN, queued, len(targets), overCap, c)
 	}
 	if acted > 0 || failed > 0 || notified > 0 || demoted > 0 {
 		m.save()
-		logger.Info.Printf("停滞回收：候选 %d（观察中 %d，冷却中 %d）档位=%s 告警 %d 暂停 %d 下沉 %d 失败 %d 本轮超限未处理 %d",
-			len(cands), waiting, cooled, mode, notified, acted, demoted, failed, overCap)
+		logger.Info.Printf("停滞回收：候选 %d（观察中 %d，冷却中 %d）档位=%s 配置上限 %d 本轮名额 %d（排队 %d）告警 %d 暂停 %d 下沉 %d 失败 %d 本轮超限未处理 %d",
+			len(cands), waiting, cooled, mode, configuredCap, capN, queued, notified, acted, demoted, failed, overCap)
 	}
 }
 
@@ -550,9 +552,14 @@ func (m *Manager) clearClocks(hash string) {
 	m.mu.Unlock()
 }
 
-// notifyOverCap 候选超过单轮上限时告警。截断本身是刻意的（积压逐轮排空），
+// notifyOverCap 候选超过单轮名额时告警。截断本身是刻意的（积压逐轮排空），
 // 但阈值配错同样表现为「每轮都超限」，必须让人看见，而不是只躺在日志里。
-func (m *Manager) notifyOverCap(now int64, total, capN, over int, c models.StalledConfig) {
+//
+// 必须区分「配置上限」与「本轮名额」：pause/demote 档会按排队任务数收紧名额
+// （要腾几个位置就处置几条）。旧文案把收紧后的数字称为「单轮上限」，配了 20
+// 却只有 1 个 queuedDL 的用户会误以为设置没生效。
+// queued < 0 表示 notify 档不受闸门约束。
+func (m *Manager) notifyOverCap(now int64, total, configuredCap, effectiveCap, queued, acted, over int, c models.StalledConfig) {
 	cd := int64(c.NotifyCooldownMinutes) * 60
 	if cd <= 0 {
 		cd = 60 * 60
@@ -568,9 +575,15 @@ func (m *Manager) notifyOverCap(now int64, total, capN, over int, c models.Stall
 	if fn == nil {
 		return
 	}
-	fn("♻️ 停滞回收本轮超限",
-		fmt.Sprintf("本轮命中 %d 条长期零速任务，单轮上限 %d，已处置 %d 条、剩 %d 条留待后续轮次。\n"+
-			"若持续出现，请核对零速时长门槛与速度阈值是否配得过宽。", total, capN, total-over, over))
+	body := fmt.Sprintf("本轮命中 %d 条长期零速任务，配置单轮上限 %d 条；", total, configuredCap)
+	if queued >= 0 && queued < configuredCap {
+		body += fmt.Sprintf("当前只有 %d 个任务排队等名额，本轮名额收紧到 %d 条，已处置 %d 条、剩 %d 条留待后续轮次。",
+			queued, effectiveCap, acted, over)
+	} else {
+		body += fmt.Sprintf("本轮已处置 %d 条、剩 %d 条留待后续轮次。", acted, over)
+	}
+	body += "\n若持续出现，请核对零速时长门槛与速度阈值是否配得过宽。"
+	fn("♻️ 停滞回收本轮超限", body)
 }
 
 func (m *Manager) inCooldown(hash string, c models.StalledConfig, now int64) bool {

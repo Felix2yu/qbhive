@@ -294,3 +294,35 @@ func TestOverCapNotify(t *testing.T) {
 		t.Errorf("冷却过期后未再告警，titles=%v", expired)
 	}
 }
+
+// 配置上限 20、只有 1 个 queuedDL 时，超限通知必须说清「上限 20、名额 1」，
+// 不能把闸门收紧后的名额误报成配置上限（用户会以为设置没保存）。
+func TestOverCapNotifyDistinguishesCapAndSlot(t *testing.T) {
+	now := time.Now().Unix()
+	stalled, queued := schedTorrents(14, now)
+	list := append(append([]models.QBTorrent{}, stalled...), queued[:1]...)
+	m, _ := schedSetup(t, list, schedCfg(models.StalledModeDemote, 20))
+	seedObserved(m, stalled, now)
+
+	var mu sync.Mutex
+	var body string
+	m.SetNotifier(func(_, msg string) {
+		mu.Lock()
+		body = msg
+		mu.Unlock()
+	})
+
+	m.ScanNow()
+
+	mu.Lock()
+	got := body
+	mu.Unlock()
+	for _, want := range []string{"配置单轮上限 20", "只有 1 个任务排队", "本轮名额收紧到 1 条", "已处置 1 条", "剩 13 条"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("超限通知缺少 %q：%s", want, got)
+		}
+	}
+	if strings.Contains(got, "单轮上限 1") {
+		t.Errorf("超限通知仍把本轮名额误报为配置上限：%s", got)
+	}
+}
