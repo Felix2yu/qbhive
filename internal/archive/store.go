@@ -66,11 +66,14 @@ type Query struct {
 	Tag      string // 命中 Tags 里的任一标签
 	From     int64  // CompletedOn >= From，0 表示不限
 	To       int64  // CompletedOn <= To，0 表示不限
-	Pending  bool   // 只看已建档未移除的候选
-	Sort     string // name / size / addedOn / completedOn / removedAt，默认 completedOn
-	Order    string // asc / desc，默认 desc
-	Offset   int
-	Limit    int
+	Pending  bool   // 只看已建档未移除的候选（等价 StatusPending）
+	// Status 历史合并视图的来源/状态筛选，见 history.go 的 Status* 常量。
+	// 空值或未知值等同全部；Pending 优先于它。
+	Status string
+	Sort   string // name / size / addedOn / completedOn / removedAt，默认 completedOn
+	Order  string // asc / desc，默认 desc
+	Offset int
+	Limit  int
 }
 
 // maxLimit 单页上限：挡住「一次把整本账本拉走」的请求
@@ -331,19 +334,7 @@ func hasTag(tags, want string) bool {
 // sortRecords 排序并以 hash 兜底比较：map 遍历顺序随机，
 // 没有稳定的末级键，排序值相同的记录会在翻页时来回跳。
 func sortRecords(list []Record, field string, asc bool) {
-	var less func(a, b Record) bool
-	switch field {
-	case "name":
-		less = func(a, b Record) bool { return strings.ToLower(a.Name) < strings.ToLower(b.Name) }
-	case "size":
-		less = func(a, b Record) bool { return a.Size < b.Size }
-	case "addedOn":
-		less = func(a, b Record) bool { return a.AddedOn < b.AddedOn }
-	case "removedAt":
-		less = func(a, b Record) bool { return a.RemovedAt < b.RemovedAt }
-	default:
-		less = func(a, b Record) bool { return a.CompletedOn < b.CompletedOn }
-	}
+	less := func(a, b Record) bool { return recordLess(a, b, field) }
 	sort.Slice(list, func(i, j int) bool {
 		a, b := list[i], list[j]
 		if less(a, b) != less(b, a) {
@@ -354,4 +345,21 @@ func sortRecords(list []Record, field string, asc bool) {
 		}
 		return a.Hash < b.Hash
 	})
+}
+
+// recordLess 按排序字段比较两条记录；值相等时返回 false，
+// 由调用方补 hash 兜底键。
+func recordLess(a, b Record, field string) bool {
+	switch field {
+	case "name":
+		return strings.ToLower(a.Name) < strings.ToLower(b.Name)
+	case "size":
+		return a.Size < b.Size
+	case "addedOn":
+		return a.AddedOn < b.AddedOn
+	case "removedAt":
+		return a.RemovedAt < b.RemovedAt
+	default:
+		return a.CompletedOn < b.CompletedOn
+	}
 }

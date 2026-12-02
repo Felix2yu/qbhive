@@ -1418,8 +1418,9 @@ func (s *Server) postProcessTest(c *gin.Context) {
 	})
 }
 
-// archiveSearch 检索留存账本。过滤、排序、分页全在服务端做：
-// 几千条历史记录不整表下发，前端只拿当前页。
+// archiveSearch 检索历史视图：留存账本 + qB 当前任务，按 info hash 合并。
+// 过滤、排序、分页全在服务端做：几千条历史记录与在库任务不整表下发，
+// 前端只拿当前页，并用 status 区分未归档 / 待移除 / 已归档 / 重新下载。
 func (s *Server) archiveSearch(c *gin.Context) {
 	if s.archiveStore == nil {
 		c.JSON(500, models.APIResponse{Success: false, Message: "归档模块未加载"})
@@ -1429,6 +1430,7 @@ func (s *Server) archiveSearch(c *gin.Context) {
 		Q:        c.Query("q"),
 		Category: c.Query("category"),
 		Tag:      c.Query("tag"),
+		Status:   c.Query("status"),
 		Sort:     c.Query("sort"),
 		Order:    c.Query("order"),
 		Pending:  c.Query("pending") == "1" || c.Query("pending") == "true",
@@ -1437,11 +1439,60 @@ func (s *Server) archiveSearch(c *gin.Context) {
 	q.To, _ = strconv.ParseInt(c.Query("to"), 10, 64)
 	q.Offset, _ = strconv.Atoi(c.DefaultQuery("offset", "0"))
 	q.Limit, _ = strconv.Atoi(c.DefaultQuery("limit", "50"))
-	records, total := s.archiveStore.Search(q)
+	live, liveReady, liveWarming := s.archiveLiveTorrents()
+	records, total := s.archiveStore.SearchHistory(q, live, liveReady)
 	c.JSON(200, models.APIResponse{Success: true, Data: map[string]interface{}{
-		"records": records,
-		"total":   total,
+		"records":     records,
+		"total":       total,
+		"liveReady":   liveReady,
+		"liveWarming": liveWarming,
 	}})
+}
+
+// archiveLiveTorrents 取 qB 当前全部任务，供历史页与账本合并。
+//
+// 优先读常驻快照（不产生 qB 请求）。装配了快照但尚未首轮同步时返回
+// warming=true，让前端稍后自动重试，而不是再拉一遍 20 MB 全量；
+// 只有未装配快照的环境才直连 qB，并保留 5 秒缓存与失败负缓存，
+// 避免历史页搜索防抖连续触发时反复请求。
+func (s *Server) archiveLiveTorrents() (list []models.QBTorrent, ready, warming bool) {
+	if s.torrentCache != nil {
+		if !s.torrentCache.Ready() {
+			return nil, false, true
+		}
+		list, err := s.torrentCache.GetTorrents("all", "", "")
+		return list, err == nil, false
+	}
+	if s.qbClient == nil {
+		return nil, false, false
+	}
+
+	const liveKey, failKey = "archive-live", "archive-live-failed"
+	now := time.Now()
+	s.tcacheMu.Lock()
+	if ent, ok := s.tcache[failKey]; ok && now.Before(ent.expiresAt) {
+		s.tcacheMu.Unlock()
+		return nil, false, false
+	}
+	if ent, ok := s.tcache[liveKey]; ok && now.Before(ent.expiresAt) {
+		list, _ := ent.data.([]models.QBTorrent)
+		s.tcacheMu.Unlock()
+		return list, true, false
+	}
+	s.tcacheMu.Unlock()
+
+	list, err := s.qbClient.GetTorrents("all", "", "")
+	s.tcacheMu.Lock()
+	if err != nil {
+		s.tcache[failKey] = &cacheEntry{expiresAt: now.Add(torrentCacheTTL)}
+		s.tcacheMu.Unlock()
+		logger.Warn.Printf("历史合并视图拉取 qB 任务失败，仅显示账本：%v", err)
+		return nil, false, false
+	}
+	s.tcache[liveKey] = &cacheEntry{data: list, expiresAt: now.Add(torrentCacheTTL)}
+	delete(s.tcache, failKey)
+	s.tcacheMu.Unlock()
+	return list, true, false
 }
 
 // archiveRemove 手动批量移除：绕过 dryRun 与做种门槛，直接建档 + 移除任务（磁盘文件保留）。

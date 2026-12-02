@@ -2614,27 +2614,43 @@ async function renderAudit(root) {
   });
 }
 
-// ---------- 历史（留存账本）----------
-// 账本可能几千上万条，过滤/排序/分页全在服务端做，这里只渲染当前页。
+// ---------- 历史（留存账本 + qB 在库任务）----------
+// 两个来源按 info hash 在服务端合并、过滤、排序、分页，这里只渲染当前页。
+// 账本可能几千上万条，qB 在库任务也可能几千条，不能整表下发。
 const _archiveState = {
   page: 1,
   pageSize: 50,
   q: "",
   category: "",
   tag: "",
-  scope: "all", // all=全部记录；pending=已建档未移除的待移除候选
-  sort: "completedOn",
+  scope: "all", // all / inqb / live / ledger / archived / pending / requeued
+  sort: "addedOn",
   order: "desc",
+};
+
+// 合并视图的来源状态：与后端 archive.Status* 一一对应
+const ARCHIVE_STATUS = {
+  archived: { label: "已归档", tone: "muted" },
+  pending:  { label: "待移除", tone: "warn" },
+  requeued: { label: "重新下载", tone: "bad" },
+  live:     { label: "未归档", tone: "info" },
+  orphan:   { label: "候选已丢失", tone: "muted" },
 };
 
 // 当前页的记录：行操作要拿磁链与移除状态，不把几百字节的磁链塞进 data 属性
 let _archiveRows = [];
 
+// 首轮任务快照通常 2~3 秒；只有这种 warming 状态才自动重试几次，
+// 连接失败不空转。用户重新进入历史页时重置。
+let _archiveWarmRetries = 0;
+let _archiveRetryTimer = null;
+
 const ARCHIVE_SORTS = [
+  ["addedOn:desc", "添加时间 ↓"],
+  ["addedOn:asc", "添加时间 ↑"],
   ["completedOn:desc", "完成时间 ↓"],
   ["completedOn:asc", "完成时间 ↑"],
   ["removedAt:desc", "移除时间 ↓"],
-  ["addedOn:desc", "添加时间 ↓"],
   ["name:asc", "名称 A→Z"],
   ["size:desc", "大小 ↓"],
   ["size:asc", "大小 ↑"],
@@ -2647,29 +2663,46 @@ function archiveQuery() {
   if (s.category) p.set("category", s.category);
   if (s.tag) p.set("tag", s.tag);
   if (s.scope === "pending") p.set("pending", "1");
+  else if (s.scope && s.scope !== "all") p.set("status", s.scope);
   p.set("sort", s.sort);
   p.set("order", s.order);
   return p;
 }
 
+// 状态列：来源状态 + qB 实时状态（下载 / 做种 / 缺文件…）
+function archiveStateTags(rec) {
+  const meta = ARCHIVE_STATUS[rec.status] || { label: rec.status || "", tone: "muted" };
+  let html = meta.label ? UI.tag(escapeHTML(meta.label), meta.tone) : "";
+  if (rec.inQb && rec.liveState) html += stateTag(rec.liveState);
+  return html;
+}
+
 async function renderArchive(root) {
   const s = _archiveState;
+  _archiveWarmRetries = 0;
+  if (_archiveRetryTimer) { clearTimeout(_archiveRetryTimer); _archiveRetryTimer = null; }
   root.innerHTML = `
     ${UI.page({
       eyebrow: "Archive",
       title: "历史",
-      desc: "已从 qB 移除的任务元数据：磁盘文件保留，磁链可复制，重复下载守卫按这本账本拦截同一条磁链。",
+      desc: "qB 当前任务与留存账本按 info hash 合并检索：未归档任务也显示在这里，状态列区分未归档 / 待移除 / 已归档 / 重新下载。",
       actions: UI.btn("刷新", { size: "sm", iconName: "refresh", id: "ar-reload" }),
     })}
     ${UI.panel({
-      title: "留存账本",
+      title: "任务历史",
+      desc: "状态：未归档=仅在 qB · 待移除=账本已建档仍在 qB · 已归档=qB 已移除 · 重新下载=已移除后又出现 · 候选已丢失=账本未移除但 qB 已无",
       iconName: "database",
       actions: `<span class="meta-text" id="ar-count"></span><span id="ar-remove-slot"></span>`,
       body: `
         ${UI.toolbar([
           UI.toolField("范围", `<select id="ar-scope" class="control">
-            <option value="all"${s.scope === "all" ? " selected" : ""}>全部记录</option>
+            <option value="all"${s.scope === "all" ? " selected" : ""}>全部（账本 + qB）</option>
+            <option value="inqb"${s.scope === "inqb" ? " selected" : ""}>在 qB 中</option>
+            <option value="live"${s.scope === "live" ? " selected" : ""}>未归档（仅在 qB）</option>
+            <option value="ledger"${s.scope === "ledger" ? " selected" : ""}>账本记录（全部）</option>
+            <option value="archived"${s.scope === "archived" ? " selected" : ""}>已归档（仅账本）</option>
             <option value="pending"${s.scope === "pending" ? " selected" : ""}>待移除候选</option>
+            <option value="requeued"${s.scope === "requeued" ? " selected" : ""}>重新下载</option>
           </select>`),
           UI.toolField("排序", `<select id="ar-sort" class="control">
             ${ARCHIVE_SORTS.map(([v, label]) =>
@@ -2677,9 +2710,10 @@ async function renderArchive(root) {
           </select>`),
           UI.toolField("分类", `<input type="text" id="ar-cat" class="control w-sm" value="${escapeHTML(s.category)}" placeholder="精确匹配" />`),
           UI.toolField("标签", `<input type="text" id="ar-tag" class="control w-sm" value="${escapeHTML(s.tag)}" placeholder="命中任一标签" />`),
-          UI.toolField("搜索", `<input type="text" id="ar-q" class="control" value="${escapeHTML(s.q)}" placeholder="名称 / 保存路径" />`, { grow: true }),
+          UI.toolField("搜索", `<input type="text" id="ar-q" class="control" value="${escapeHTML(s.q)}" placeholder="名称 / 保存路径（同时搜 qB 与账本）" />`, { grow: true }),
         ])}
-        <div id="ar-body">${UI.loading("检索账本…")}</div>
+        <div class="notice-slot" id="ar-notice"></div>
+        <div id="ar-body">${UI.loading("检索历史…")}</div>
       `,
     })}
   `;
@@ -2715,13 +2749,35 @@ async function fetchArchive() {
     body.innerHTML = notice(`检索失败：${escapeHTML(r.message || "未知错误")}`, "danger");
     if (count) count.textContent = "";
     if (slot) slot.innerHTML = "";
+    const noticeSlot = $("#ar-notice");
+    if (noticeSlot) noticeSlot.innerHTML = "";
     return;
   }
   const data = r.data || {};
   const records = Array.isArray(data.records) ? data.records : [];
   const total = Number.isFinite(data.total) ? data.total : 0;
+  const liveReady = data.liveReady !== false;
+  if (liveReady) _archiveWarmRetries = 0;
   _archiveRows = records;
   if (count) count.textContent = `共 ${total} 条`;
+
+  const noticeSlot = $("#ar-notice");
+  if (noticeSlot) {
+    let warnMsg = "";
+    if (!liveReady) {
+      if (data.liveWarming && _archiveWarmRetries < 3) {
+        _archiveWarmRetries++;
+        if (_archiveRetryTimer) clearTimeout(_archiveRetryTimer);
+        _archiveRetryTimer = setTimeout(() => { _archiveRetryTimer = null; fetchArchive(); }, 2500);
+        warnMsg = "qB 任务快照正在首次同步，当前先显示留存账本；几秒后会自动重试。";
+      } else if (data.liveWarming) {
+        warnMsg = "qB 任务快照仍未就绪，当前只显示留存账本；请稍后点「刷新」。";
+      } else {
+        warnMsg = "qB 任务暂时不可用（连接失败），当前只显示留存账本；未归档任务不会出现在结果里。";
+      }
+    }
+    noticeSlot.innerHTML = warnMsg ? notice(warnMsg, "warn") : "";
+  }
 
   // 候选视图才给排空按钮：N 是当前筛选下的候选总数，不是本页条数
   if (slot) {
@@ -2734,26 +2790,33 @@ async function fetchArchive() {
 
   if (records.length === 0) {
     const filtered = _archiveState.q || _archiveState.category || _archiveState.tag;
-    body.innerHTML = UI.empty(
-      filtered ? "没有匹配的记录" : _archiveState.scope === "pending" ? "暂无待移除候选" : "账本暂无记录",
-      { iconName: filtered ? "search" : "database" },
-    );
+    const emptyText = filtered ? "没有匹配的记录"
+      : _archiveState.scope === "pending" ? "暂无待移除候选"
+      : _archiveState.scope === "live" ? "qB 中没有未归档任务"
+      : _archiveState.scope === "requeued" ? "没有检测到重新下载"
+      : "暂无任务记录";
+    body.innerHTML = UI.empty(emptyText, { iconName: filtered ? "search" : "database" });
     return;
   }
 
   const rows = records.map(rec => {
     const removed = rec.removedAt > 0;
+    const inLedger = rec.inLedger !== false;
     return `
       <div class="data-row archive-row">
         <span class="data-cell torrent-name" title="${escapeHTML(rec.name)}">${escapeHTML(rec.name)}</span>
-        <span class="data-cell data-cell--size">${rec.size ? humanSize(rec.size) : ""}</span>
+        <span class="data-cell data-cell--size">${rec.size > 0 ? humanSize(rec.size) : ""}</span>
         <span class="data-cell data-cell--cat">${rec.category ? UI.tag(escapeHTML(rec.category)) : ""}</span>
         <span class="data-cell data-cell--time">${rec.completedOn ? fmtTime(rec.completedOn) : ""}</span>
         <span class="data-cell data-cell--path mono" title="${escapeHTML(rec.savePath)}">${escapeHTML(rec.savePath)}</span>
-        <span class="data-cell data-cell--state">${removed ? UI.tag("已移除", "muted") : UI.tag("待移除候选", "warn")}</span>
+        <span class="data-cell data-cell--state">${archiveStateTags(rec)}</span>
         <span class="data-cell data-cell--actions">
           ${UI.btn("磁链", { size: "xs", iconName: "link", title: "复制磁链", attrs: `data-ar-magnet="${escapeHTML(rec.hash)}"` })}
-          ${UI.btn("删除", { size: "xs", variant: "danger", title: removed ? "删除账本记录，解除重复守卫" : "删除候选记录", attrs: `data-ar-del="${escapeHTML(rec.hash)}"` })}
+          ${inLedger ? UI.btn("删除", {
+            size: "xs", variant: "danger",
+            title: removed ? "删除账本记录，解除重复守卫" : "删除候选记录",
+            attrs: `data-ar-del="${escapeHTML(rec.hash)}"`,
+          }) : ""}
         </span>
       </div>`;
   });
@@ -2802,18 +2865,23 @@ async function fetchArchive() {
 
 // 排空当前筛选下的候选：账本单页上限 1000 条，按 total 逐页取回哈希再一次性提交。
 // 只提交本页那几十条会让「移除 7000 条」变成点 140 次。
+// 「候选已丢失」（账本未移除但 qB 里已经没有）的记录只跳过：它们无法通过 qB 删除，
+// 但必须留在账本里，用户可单条删除。offset 按已读取条数推进，不能按 hash 数推进，
+// 否则跳过的记录会让翻页原地打转。
 async function removeCandidates(total) {
   const ok = await confirmDialog("确认移除候选",
-    `将把当前筛选出的 ${total} 条候选任务从 qB 移除，磁盘文件保留。\n` +
+    `将把当前筛选出的 ${total} 条候选任务中仍在 qB 的任务移除，磁盘文件保留。\n` +
+    "账本里「候选已丢失」的记录会保留，需要单条删除。\n" +
     "此操作绕过试运行与做种门槛，且不备份 .torrent —— 移除后无法一键加回做种。",
-    { danger: true, okText: `移除 ${total} 条` });
+    { danger: true, okText: "移除在库候选" });
   if (!ok) return;
 
   const hashes = [];
-  while (hashes.length < total) {
+  let offset = 0;
+  while (offset < total) {
     const p = archiveQuery();
     p.set("pending", "1");
-    p.set("offset", String(hashes.length));
+    p.set("offset", String(offset));
     p.set("limit", "1000");
     const r = await api("GET", `/archive?${p}`);
     const slot = $("#ar-remove-slot");
@@ -2826,10 +2894,17 @@ async function removeCandidates(total) {
     }
     const recs = Array.isArray(r.data?.records) ? r.data.records : [];
     if (recs.length === 0) break;
-    for (const rec of recs) hashes.push(rec.hash);
-    slot.innerHTML = `<span class="meta-text">读取候选 ${hashes.length}/${total}…</span>`;
+    offset += recs.length;
+    for (const rec of recs) {
+      if (rec.inQb !== false) hashes.push(rec.hash);
+    }
+    slot.innerHTML = `<span class="meta-text">读取候选 ${offset}/${total}，待移除 ${hashes.length} 条…</span>`;
   }
-  if (hashes.length === 0) { fetchArchive(); return; }
+  if (hashes.length === 0) {
+    toast("筛选结果里没有仍在 qB 的候选，已丢失任务的账本记录请单条删除", "err");
+    fetchArchive();
+    return;
+  }
 
   const res = await api("POST", "/archive/remove", { hashes });
   toast(res.message || (res.success ? "已移除 ✓" : "移除失败"), res.success ? "ok" : "err");

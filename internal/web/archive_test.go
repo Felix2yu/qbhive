@@ -17,6 +17,7 @@ import (
 
 	"github.com/Felix2yu/qbhive/internal/archive"
 	"github.com/Felix2yu/qbhive/internal/models"
+	qb "github.com/Felix2yu/qbhive/internal/qbittorrent"
 	"github.com/gin-gonic/gin"
 )
 
@@ -32,9 +33,12 @@ type archiveEnv struct {
 func newArchiveEnv(t *testing.T, token, torrentsBody string) *archiveEnv {
 	t.Helper()
 	m := newMockQB(t)
-	if torrentsBody != "" {
-		m.torrentsBody = torrentsBody
+	if torrentsBody == "" {
+		// 账本接口测试默认让 qB 空着，避免历史合并视图引入与用例无关的任务；
+		// 需要验证合并时再显式传入 qB 任务列表。
+		torrentsBody = "[]"
 	}
+	m.torrentsBody = torrentsBody
 	dir := t.TempDir()
 	s := setupTestServerFull(t, dir, m.URL(), token)
 	store := archive.NewStore(filepath.Join(dir, "archive.jsonl"))
@@ -246,6 +250,226 @@ func TestArchiveSearch_ModuleNotLoaded(t *testing.T) {
 	}
 	if resp := decodeAPI(t, w); resp.Success || resp.Message == "" {
 		t.Errorf("应 success=false 且带说明，got %+v", resp)
+	}
+}
+
+// =============== GET /api/archive：账本 + qB 合并视图 ===============
+
+type archiveHistoryPage struct {
+	Records     []archive.HistoryItem `json:"records"`
+	Total       int                   `json:"total"`
+	LiveReady   bool                  `json:"liveReady"`
+	LiveWarming bool                  `json:"liveWarming"`
+}
+
+func searchArchiveHistory(t *testing.T, r *gin.Engine, query string) archiveHistoryPage {
+	t.Helper()
+	w := serveJSON(t, r, "GET", "/api/archive?"+query, "")
+	if w.Code != 200 {
+		t.Fatalf("检索应返回 200，got %d body=%s", w.Code, w.Body.String())
+	}
+	resp := decodeAPI(t, w)
+	if !resp.Success {
+		t.Fatalf("检索应 success，got message=%q", resp.Message)
+	}
+	var page archiveHistoryPage
+	resp.bindData(t, &page)
+	return page
+}
+
+func historyItemsByHash(page archiveHistoryPage) map[string]archive.HistoryItem {
+	out := make(map[string]archive.HistoryItem, len(page.Records))
+	for _, it := range page.Records {
+		out[it.Hash] = it
+	}
+	return out
+}
+
+// 同 hash 的账本记录与 qB 任务只出现一次，状态按「是否已移除 / 是否仍在 qB」区分。
+const archiveMergeJSON = `[` +
+	`{"hash":"h2","name":"Gamma 在库改名","state":"stoppedUP","progress":1,"size":200,` +
+	`"completion_on":3000,"added_on":2900,"save_path":"/data/gamma-new","category":"剧集","tags":"4k",` +
+	`"tracker":"http://tr/gamma"},` +
+	`{"hash":"h5","name":"Requeued 重下","state":"downloading","progress":0.2,"size":250,` +
+	`"completion_on":0,"added_on":5000,"save_path":"/media/requeued","category":"电影","tags":"4k",` +
+	`"tracker":"http://tr/requeued"},` +
+	`{"hash":"h4","name":"Delta 未归档","state":"downloading","progress":0.5,"size":400,` +
+	`"completion_on":0,"added_on":4000,"save_path":"/media/delta","category":"动漫","tags":"追番",` +
+	`"tracker":"http://tr/delta"}]`
+
+// 合并夹具覆盖四种状态：
+// h1 已归档（qB 无）、h2 待移除（qB 有）、h3 候选已丢失（qB 无）、
+// h5 重新下载（账本已移除但 qB 又有）、h4 未归档（仅 qB）。
+func seedMergeLedger(t *testing.T, e *archiveEnv) {
+	t.Helper()
+	e.seed(t,
+		archRecord("h1", "Alpha.mkv", "电影", "转码", "/media/alpha", 300, 1000, 1100),
+		archRecord("h2", "Gamma.mkv", "电影", "转码", "/data/gamma", 200, 3000, 0),
+		archRecord("h3", "Orphan.mkv", "剧集", "4k", "/data/orphan", 150, 2500, 0),
+		archRecord("h5", "Requeued.mkv", "电影", "4k", "/media/requeued", 250, 1500, 1600),
+	)
+}
+
+func TestArchiveSearch_MergesLedgerAndQbTasks(t *testing.T) {
+	e := newArchiveEnv(t, "", archiveMergeJSON)
+	seedMergeLedger(t, e)
+	page := searchArchiveHistory(t, archiveRouter(e.srv), "")
+
+	if !page.LiveReady {
+		t.Fatal("qB 可达时 liveReady 应为 true")
+	}
+	if page.Total != 5 || len(page.Records) != 5 {
+		t.Fatalf("账本 4 条 + 仅在 qB 的 h4 应合并成 5 条，got total=%d len=%d", page.Total, len(page.Records))
+	}
+	by := historyItemsByHash(page)
+	if len(by) != 5 {
+		t.Fatalf("同 hash 不能重复出现，got %d 个唯一 hash", len(by))
+	}
+
+	if it := by["h1"]; it.Status != archive.StatusArchived || it.InQb || !it.InLedger {
+		t.Errorf("h1 已从 qB 移除，应是 archived：%+v", it)
+	}
+	if it := by["h2"]; it.Status != archive.StatusPending || !it.InQb || !it.InLedger {
+		t.Errorf("h2 仍在 qB，应是 pending：%+v", it)
+	} else {
+		if it.Name != "Gamma 在库改名" || it.Category != "剧集" || it.SavePath != "/data/gamma-new" {
+			t.Errorf("h2 应显示 qB 的实时元数据：%+v", it)
+		}
+		if it.LiveState != "stoppedUP" || it.Progress != 1 {
+			t.Errorf("h2 应带 qB 状态与进度：%+v", it)
+		}
+	}
+	if it := by["h3"]; it.Status != archive.StatusOrphan || it.InQb {
+		t.Errorf("h3 账本未移除但 qB 已无任务，应是 orphan：%+v", it)
+	}
+	if it := by["h5"]; it.Status != archive.StatusRequeued || !it.InQb || it.RemovedAt != 1600 {
+		t.Errorf("h5 账本已移除但 qB 又出现，应是 requeued 且保留 RemovedAt：%+v", it)
+	}
+	if it := by["h4"]; it.Status != archive.StatusLive || !it.InQb || it.InLedger {
+		t.Errorf("h4 只在 qB 中，应是未归档 live：%+v", it)
+	} else {
+		if it.Magnet == "" || it.LiveState != "downloading" {
+			t.Errorf("未归档任务也要带磁链和 qB 状态：%+v", it)
+		}
+	}
+
+	// 搜索必须同时命中 qB 中未归档的任务
+	page = searchArchiveHistory(t, archiveRouter(e.srv), "q="+url.QueryEscape("Delta"))
+	if page.Total != 1 || len(page.Records) != 1 || page.Records[0].Hash != "h4" {
+		t.Errorf("关键字搜到 qB 未归档任务 h4，got total=%d %+v", page.Total, page.Records)
+	}
+}
+
+func TestArchiveSearch_MergedStatusFilters(t *testing.T) {
+	e := newArchiveEnv(t, "", archiveMergeJSON)
+	seedMergeLedger(t, e)
+	r := archiveRouter(e.srv)
+
+	cases := []struct {
+		name  string
+		query url.Values
+		want  string
+	}{
+		{"仅在 qB", url.Values{"status": {"live"}}, "h4"},
+		{"在 qB 中（含待移除与重新下载）", url.Values{"status": {"inqb"}}, "h2,h5,h4"},
+		{"已归档", url.Values{"status": {"archived"}}, "h1"},
+		{"仅账本", url.Values{"status": {"ledger"}}, "h2,h3,h5,h1"},
+		{"待移除候选包含任务已丢失的账本记录", url.Values{"status": {"pending"}}, "h2,h3"},
+		{"待移除候选不包含 live-only", url.Values{"pending": {"1"}}, "h2,h3"},
+		{"候选已丢失", url.Values{"status": {"orphan"}}, "h3"},
+		{"重新下载", url.Values{"status": {"requeued"}}, "h5"},
+		{"未知状态等同全部", url.Values{"status": {"whatever"}}, "h2,h3,h5,h1,h4"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			page := searchArchiveHistory(t, r, tc.query.Encode())
+			want := map[string]bool{}
+			for _, h := range strings.Split(tc.want, ",") {
+				if h != "" {
+					want[h] = true
+				}
+			}
+			if page.Total != len(want) {
+				t.Errorf("total want %d got %d (%+v)", len(want), page.Total, page.Records)
+			}
+			for _, it := range page.Records {
+				if !want[it.Hash] {
+					t.Errorf("不该出现在结果里：%s (%s)", it.Hash, it.Status)
+				}
+			}
+		})
+	}
+}
+
+func TestArchiveSearch_RequeuedWhenQbHasArchivedHash(t *testing.T) {
+	const requeuedJSON = `[{"hash":"h1","name":"Alpha 重下","state":"downloading","progress":0.1,` +
+		`"size":300,"completion_on":0,"added_on":5000,"save_path":"/media/alpha","tracker":"http://tr/a"}]`
+	e := newArchiveEnv(t, "", requeuedJSON)
+	e.seedThree(t)
+
+	page := searchArchiveHistory(t, archiveRouter(e.srv), "status=requeued")
+	if page.Total != 1 || len(page.Records) != 1 {
+		t.Fatalf("h1 账本已移除但 qB 又出现，应命中 1 条，got total=%d %+v", page.Total, page.Records)
+	}
+	it := page.Records[0]
+	if it.Hash != "h1" || it.Status != archive.StatusRequeued || !it.InQb || !it.InLedger {
+		t.Errorf("应标记 requeued 且保留账本归属：%+v", it)
+	}
+	if it.RemovedAt != 1100 {
+		t.Errorf("RemovedAt 必须保留供前端解除守卫：%+v", it)
+	}
+}
+
+// 装配了共享快照但首轮全量还没完成时，历史页先显示账本并告知前端
+// warming（自动重试），不能为了合并再直连 qB 拉一遍全量。
+func TestArchiveSearch_LiveSnapshotWarming(t *testing.T) {
+	e := newArchiveEnv(t, "", "")
+	e.srv.SetTorrentCache(qb.NewTorrentCache(e.qb.URL(), "u", "p", ""))
+	e.seed(t, archRecord("h1", "Alpha.mkv", "电影", "转码", "/media/alpha", 100, 1000, 0))
+
+	page := searchArchiveHistory(t, archiveRouter(e.srv), "")
+	if page.LiveReady {
+		t.Fatal("快照未就绪时 liveReady 必须为 false")
+	}
+	if !page.LiveWarming {
+		t.Fatal("快照未就绪时应返回 liveWarming=true，前端据此自动重试")
+	}
+	if page.Total != 1 || len(page.Records) != 1 {
+		t.Fatalf("应仍返回账本 1 条，got total=%d %+v", page.Total, page.Records)
+	}
+	if got := len(e.qb.torrentsRequests()); got != 0 {
+		t.Errorf("快照未就绪时不该直连 qB 拉全量，got %d 次请求", got)
+	}
+}
+
+// qB 不可达时只能展示账本，绝不能把候选误标成「任务已丢失」或凭空造出 live 行。
+func TestArchiveSearch_QbUnavailableFallsBackToLedger(t *testing.T) {
+	e := newArchiveEnv(t, "", "")
+	e.seedThree(t)
+	e.qb.torrentsStatus = http.StatusBadGateway
+	e.qb.torrentsBody = "not-json"
+
+	page := searchArchiveHistory(t, archiveRouter(e.srv), "")
+	if page.LiveReady {
+		t.Fatal("qB 请求失败时 liveReady 必须为 false")
+	}
+	if page.Total != 3 || len(page.Records) != 3 {
+		t.Fatalf("应只返回账本 3 条，got total=%d len=%d", page.Total, len(page.Records))
+	}
+	for _, it := range page.Records {
+		if it.InQb {
+			t.Errorf("qB 不可达时不能标记 InQb：%+v", it)
+		}
+		if it.Hash == "h3" && it.Status != archive.StatusPending {
+			t.Errorf("快照缺失不能把账本候选标成 orphan，got %q", it.Status)
+		}
+	}
+
+	// 失败负缓存：短时间内再搜不应反复打超时的 qB
+	before := len(e.qb.torrentsRequests())
+	searchArchiveHistory(t, archiveRouter(e.srv), "q=Gamma")
+	if after := len(e.qb.torrentsRequests()); after != before {
+		t.Errorf("失败应缓存 5 秒，后续请求不该再打 qB，before=%d after=%d", before, after)
 	}
 }
 

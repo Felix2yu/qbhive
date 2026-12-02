@@ -1936,11 +1936,11 @@ input::file-selector-button {
 
 /* 历史（留存账本）：名称与保存路径保留最小可读宽度，窄屏由外层横向滚动 */
 .table--archive {
-  min-width: 994px;
+  min-width: 1040px;
 }
 
 .table--archive .data-row {
-  grid-template-columns: minmax(190px, 1fr) 82px 104px 150px minmax(160px, 1.1fr) 76px 128px;
+  grid-template-columns: minmax(190px, 1fr) 82px 104px 150px minmax(160px, 1.1fr) 118px 128px;
 }
 
 .table--archive .data-cell--size {
@@ -1951,6 +1951,17 @@ input::file-selector-button {
 .table--archive .data-cell--cat,
 .table--archive .data-cell--state {
   text-align: center;
+}
+
+/* 状态列可能同时有「来源状态 + qB 状态」两个标签，允许折行 */
+.table--archive .data-cell--state {
+  white-space: normal;
+  line-height: 1.9;
+  overflow: visible;
+}
+
+.table--archive .data-cell--state .tag + .tag {
+  margin-left: 4px;
 }
 
 .table--archive .data-cell--time {
