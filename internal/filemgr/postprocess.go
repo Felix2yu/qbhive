@@ -76,6 +76,24 @@ func (m *Manager) postEnabled() bool {
 	return m.cfg.Get().FileManager.PostProcess.Enabled
 }
 
+// postProcessConfigError 返回「已启用但还缺少什么」的可读原因；配置完整时返回空串。
+// 两种模式各自校验必要参数：命令行要有命令，Permute 要有预设 ID。
+func postProcessConfigError(pc models.PostProcessConfig) string {
+	switch pc.Mode {
+	case "", models.PostProcessModeCommand:
+		if strings.TrimSpace(pc.Command) == "" {
+			return "未配置后处理命令"
+		}
+	case models.PostProcessModePermute:
+		if strings.TrimSpace(pc.Permute.PresetID) == "" {
+			return "未配置 Permute 预设"
+		}
+	default:
+		return fmt.Sprintf("使用了未知的后处理模式 %q", pc.Mode)
+	}
+	return ""
+}
+
 // postTaskFiltered 整任务级的分类/标签过滤：返回是否跳过后处理以及写进日志的原因。
 // 四个名单全留空即不过滤。判定只用 qB 报出的 category/tags，不发任何请求，所以它排在
 // 取文件列表之前——被过滤掉的任务不该为它花掉一次 /torrents/files。
@@ -254,9 +272,9 @@ func (m *Manager) handlePostProcess(t models.QBTorrent) (done bool, retry bool) 
 			return true, false
 		}
 	}
-	// 命令都没配就别占着任务反复重试：终结掉并把原因写清楚
-	if strings.TrimSpace(pc.Command) == "" {
-		logger.Warn.Printf("后处理 [%s] 已启用但未配置命令，跳过", t.Name)
+	// 执行方式都没配就别占着任务反复重试：终结掉并把原因写清楚
+	if why := postProcessConfigError(pc); why != "" {
+		logger.Warn.Printf("后处理 [%s] 已启用但%s，跳过", t.Name, why)
 		m.markPostSettled(t.Hash)
 		return true, false
 	}
@@ -509,11 +527,15 @@ func SafeTargetPath(savePath, name string) (string, bool) {
 	return p, true
 }
 
-// runPostProcess 后台执行后处理命令（成功后的清理在命令内部调用）
+// runPostProcess 后台执行后处理（成功后的清理在内部调用）
 func (m *Manager) runPostProcess(t models.QBTorrent, file string, pc models.PostProcessConfig) {
-	runPostCommandWithRetry(t, file, pc, func(tt models.QBTorrent, src string, started time.Time) {
-		m.postPrune(tt, src, started, pc)
-	})
+	if pc.EffectiveMode() == models.PostProcessModePermute {
+		m.runPermuteProcess(t, file, pc)
+	} else {
+		runPostCommandWithRetry(t, file, pc, func(tt models.QBTorrent, src string, started time.Time) {
+			m.postPrune(tt, src, started, pc)
+		})
+	}
 	// 成功与重试耗尽都算收尾：移除判定等的是「没有在跑的命令」，
 	// 不是「命令成功」，失败放弃的任务同样该能移除
 	m.markPostFinished(t.Hash)
@@ -822,6 +844,8 @@ func pickPruneAction(src string, srcSize int64, outs []probeCandidate) (keep str
 }
 
 // postPrune 转码成功后的大小二选一清理（删除前过一遍 ffprobe 校验）。
+// 命令行模式无法预知产物名，走「同目录 + 同主名 + 不早于开始时刻」的发现规则；
+// Permute MCP 模式用 postPruneOutputs 传入 MCP 返回的真实产物路径。
 //
 //	产物 < 源文件 → 删除源文件，保留产物（产物更小说明转码有效，原片体积大是没压过的）
 //	产物 >= 源文件 → 保留源文件，删除产物
@@ -829,60 +853,113 @@ func pickPruneAction(src string, srcSize int64, outs []probeCandidate) (keep str
 // 但删除源文件是**有前提**的：必须先拿到一个 ffprobe 校验通过的产物，证明它真的
 // 解得出视频流。转码命令返回 0 不代表产物可用（转码被中断、封装损坏都会留个小文件），
 // 光按大小判定就会把完好的原片换成一个坏文件——这正是这个校验要挡住的情况。
-//
-// 判定依据是「源文件同目录下、与原片同名（只换扩展名）、且不早于命令开始时刻的新
-// 视频文件」，三条同时满足才算产物，找不到就什么都不动。
 // 每次删除都会写一条 pruned 审计记录（不可回退），日志里也留完整路径。
 func (m *Manager) postPrune(t models.QBTorrent, src string, started time.Time, pc models.PostProcessConfig) {
+	m.postPruneCandidates(t, src, started, pc, nil)
+}
+
+// postPruneOutputs 用调用方给出的真实产物路径做同样的校验与二选一。
+// Permute MCP 的产物目录、文件名都由 Permute 决定（它会挑一个不冲突的名字），
+// 不能再靠「与原片同名」去猜；直接信任 MCP 返回的 outputs，但仍逐个 stat + ffprobe。
+func (m *Manager) postPruneOutputs(t models.QBTorrent, src string, started time.Time, pc models.PostProcessConfig, outputs []string) {
+	m.postPruneCandidates(t, src, started, pc, outputs)
+}
+
+// postPruneCandidates explicit 为 nil 时扫描源文件目录；非 nil 时只用这些路径。
+func (m *Manager) postPruneCandidates(t models.QBTorrent, src string, started time.Time, pc models.PostProcessConfig, explicit []string) {
 	si, err := os.Stat(src)
 	if err != nil {
 		logger.Warn.Printf("后处理 [%s] 清理前读取源文件失败：%v，跳过清理", t.Name, err)
 		return
 	}
 	dir := filepath.Dir(src)
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		logger.Warn.Printf("后处理 [%s] 清理前读取目录 %s 失败：%v，跳过清理", t.Name, dir, err)
-		return
-	}
-	var raw []os.DirEntry
-	for _, e := range entries {
-		if e.Name()[0] == '.' {
-			continue
+	var cands []probeCandidate
+
+	if explicit != nil {
+		seen := make(map[string]bool, len(explicit))
+		for _, p := range explicit {
+			p = strings.TrimSpace(p)
+			if p == "" {
+				continue
+			}
+			if !filepath.IsAbs(p) {
+				p = filepath.Join(dir, p)
+			}
+			if p == src || seen[p] {
+				continue
+			}
+			seen[p] = true
+			// 扩展名比较要去点：filepath.Ext 返回 ".mov"，表里存的是无点的 "mov"
+			ext := strings.ToLower(strings.TrimPrefix(filepath.Ext(p), "."))
+			if !postVideoExts[ext] {
+				logger.Warn.Printf("后处理 [%s] Permute 产物不是已知视频扩展名，跳过清理：%s", t.Name, p)
+				continue
+			}
+			fi, err := os.Stat(p)
+			if err != nil || !fi.Mode().IsRegular() || fi.Size() <= 0 {
+				logger.Warn.Printf("后处理 [%s] Permute 产物不存在或为空，跳过：%s", t.Name, p)
+				continue
+			}
+			// 路径字符串不同也可能指向同一个文件（符号链接、/var 与 /private/var）；
+			// 把原片自己当成产物，最后会得出「保留原片、删除产物」而删掉原片。
+			if os.SameFile(fi, si) {
+				logger.Warn.Printf("后处理 [%s] Permute 产物与源文件是同一个文件，跳过：%s", t.Name, p)
+				continue
+			}
+			cands = append(cands, probeCandidate{path: p, size: fi.Size(), ok: true})
 		}
-		if e.Name() == filepath.Base(src) {
-			continue // 源文件本身不是产物
+		if len(cands) == 0 {
+			logger.Info.Printf("后处理 [%s] Permute 未返回可用的视频产物，跳过大小清理", t.Name)
+			return
 		}
-		// 产物必须与原片同名（只换扩展名）才算数。文件散在共享分类根时，
-		// 「同目录 + mtime 不早于开始」完全不能证明这个视频是本次转码的产物——
-		// 它很可能是另一个任务刚下完的片子，被认错就会拿别人的文件去比大小、
-		// 甚至把别人的文件当产物删掉。
-		if strings.TrimSuffix(e.Name(), filepath.Ext(e.Name())) !=
-			strings.TrimSuffix(filepath.Base(src), filepath.Ext(src)) {
-			continue
+	} else {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			logger.Warn.Printf("后处理 [%s] 清理前读取目录 %s 失败：%v，跳过清理", t.Name, dir, err)
+			return
 		}
-		// 扩展名比较要去点：filepath.Ext 返回 ".mov"，表里存的是无点的 "mov"
-		ext := strings.ToLower(strings.TrimPrefix(filepath.Ext(e.Name()), "."))
-		if !postVideoExts[ext] {
-			continue
+		for _, e := range entries {
+			if e.Name()[0] == '.' {
+				continue
+			}
+			if e.Name() == filepath.Base(src) {
+				continue // 源文件本身不是产物
+			}
+			// 产物必须与原片同名（只换扩展名）才算数。文件散在共享分类根时，
+			// 「同目录 + mtime 不早于开始」完全不能证明这个视频是本次转码的产物——
+			// 它很可能是另一个任务刚下完的片子，被认错就会拿别人的文件去比大小、
+			// 甚至把别人的文件当产物删掉。
+			if strings.TrimSuffix(e.Name(), filepath.Ext(e.Name())) !=
+				strings.TrimSuffix(filepath.Base(src), filepath.Ext(src)) {
+				continue
+			}
+			// 扩展名比较要去点：filepath.Ext 返回 ".mov"，表里存的是无点的 "mov"
+			ext := strings.ToLower(strings.TrimPrefix(filepath.Ext(e.Name()), "."))
+			if !postVideoExts[ext] {
+				continue
+			}
+			fi, err := e.Info()
+			if err != nil || fi.IsDir() || fi.Size() <= 0 {
+				continue
+			}
+			// 只认「不早于命令开始时刻」的新文件。
+			// 这里刻意不加宽容时间：粗粒度文件系统（1s 刻度）只会把新文件的 mtime
+			// 向下取整、看起来更旧，于是恰好被滤掉 → 判定为「无产物」→ 不动任何文件，
+			// 是安全的方向；反过来放宽时间反而会把早已存在的旧文件当成产物，
+			// 进而误删完好的原片。
+			if fi.ModTime().Before(started) {
+				continue
+			}
+			cands = append(cands, probeCandidate{
+				path: filepath.Join(dir, e.Name()),
+				size: fi.Size(),
+				ok:   true,
+			})
 		}
-		fi, err := e.Info()
-		if err != nil || fi.IsDir() || fi.Size() <= 0 {
-			continue
+		if len(cands) == 0 {
+			logger.Info.Printf("后处理 [%s] 未在 %s 发现新产物，跳过大小清理", t.Name, dir)
+			return
 		}
-		// 只认「不早于命令开始时刻」的新文件。
-		// 这里刻意不加宽容时间：粗粒度文件系统（1s 刻度）只会把新文件的 mtime
-		// 向下取整、看起来更旧，于是恰好被滤掉 → 判定为「无产物」→ 不动任何文件，
-		// 是安全的方向；反过来放宽时间反而会把早已存在的旧文件当成产物，
-		// 进而误删完好的原片。
-		if fi.ModTime().Before(started) {
-			continue
-		}
-		raw = append(raw, e)
-	}
-	if len(raw) == 0 {
-		logger.Info.Printf("后处理 [%s] 未在 %s 发现新产物，跳过大小清理", t.Name, dir)
-		return
 	}
 
 	// 校验器：Verify 打开（默认）时必须能拿到 ffprobe，否则一律放弃删除——
@@ -898,28 +975,20 @@ func (m *Manager) postPrune(t models.QBTorrent, src string, started time.Time, p
 		}
 	}
 
-	var cands []probeCandidate
-	for _, e := range raw {
-		p := filepath.Join(dir, e.Name())
-		fi, err := e.Info()
-		if err != nil {
-			continue
-		}
+	for i := range cands {
 		// ok 默认 true + checked 标记：没跑校验时视作有效，
 		// 这样「关闭删除前校验」时仍能回到纯大小判定，而不是干脆不清理
-		c := probeCandidate{path: p, size: fi.Size(), ok: true}
 		if bin != "" {
-			c.ok, c.detail = probeVideoFile(bin, p)
-			c.checked = true
-			if c.ok {
+			cands[i].ok, cands[i].detail = probeVideoFile(bin, cands[i].path)
+			cands[i].checked = true
+			if cands[i].ok {
 				logger.Info.Printf("后处理 [%s] 产物校验通过：%s（%.1f MB，%s）",
-					t.Name, p, float64(c.size)/1e6, c.detail)
+					t.Name, cands[i].path, float64(cands[i].size)/1e6, cands[i].detail)
 			} else {
 				logger.Warn.Printf("后处理 [%s] 产物校验未通过，不能用于替换原片：%s（%.1f MB）%s",
-					t.Name, p, float64(c.size)/1e6, c.detail)
+					t.Name, cands[i].path, float64(cands[i].size)/1e6, cands[i].detail)
 			}
 		}
-		cands = append(cands, c)
 	}
 
 	keep, drop, reason := pickPruneAction(src, si.Size(), cands)
@@ -1004,17 +1073,17 @@ type PostTestResult struct {
 	Reason   string `json:"reason,omitempty"`
 }
 
-// RunPostProcessTest 手动跑一次后处理命令（设置页「测试运行」用），同步执行。
+// RunPostProcessTest 手动跑一次后处理（设置页「测试运行」用），同步执行。
 // category/tags 是模拟的任务上下文：填了就能带着 $CATEGORY / $TAGS（以及 {category}
 // {tags} 占位符）验证脚本按分类/标签分派的分支，不填就是空值。
-// 不执行任何清理动作——测试的目的是验证命令本身能不能跑通，不该顺手删文件。
+// 不执行任何清理动作——测试的目的是验证命令/连接本身能不能跑通，不该顺手删文件。
 func (m *Manager) RunPostProcessTest(file, category, tags string) (*PostTestResult, error) {
 	pc := m.cfg.Get().FileManager.PostProcess
 	if !pc.Enabled {
 		return &PostTestResult{Code: -1}, fmt.Errorf("后处理未启用")
 	}
-	if strings.TrimSpace(pc.Command) == "" {
-		return &PostTestResult{Code: -1}, fmt.Errorf("请先填写后处理命令")
+	if why := postProcessConfigError(pc); why != "" {
+		return &PostTestResult{Code: -1}, fmt.Errorf("后处理配置不完整：%s", why)
 	}
 	if strings.TrimSpace(file) == "" {
 		return &PostTestResult{Code: -1}, fmt.Errorf("请填写测试用的文件绝对路径")
@@ -1022,14 +1091,31 @@ func (m *Manager) RunPostProcessTest(file, category, tags string) (*PostTestResu
 	t := models.QBTorrent{Name: "（测试）", Category: category, Tags: tags, SavePath: filepath.Dir(file)}
 	skip, why := postTaskFiltered(t, pc)
 	res := &PostTestResult{Filtered: skip, Reason: why}
+	timeout := pc.Timeout
+	if timeout <= 0 {
+		timeout = int(postTestTimeout.Seconds())
+	}
+
+	if pc.EffectiveMode() == models.PostProcessModePermute {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeout)*time.Second)
+		defer cancel()
+		c := newMCPClient(pc.Permute.MCPURL, pc.Permute.Token)
+		outputs, err := c.convertFile(ctx, file, "QBHive 测试", pc)
+		if err != nil {
+			res.Code = -1
+			res.Output = err.Error()
+			logger.Warn.Printf("后处理测试运行（Permute MCP）失败：%v（文件 %s）", err, file)
+			return res, err
+		}
+		res.Code = 0
+		res.Output = "Permute 转码完成，产物：\n" + strings.Join(outputs, "\n")
+		return res, nil
+	}
+
 	cmdStr, err := renderPostCommand(pc.Command, t, file)
 	if err != nil {
 		res.Code = -1
 		return res, err
-	}
-	timeout := pc.Timeout
-	if timeout <= 0 {
-		timeout = int(postTestTimeout.Seconds())
 	}
 	code, output, err := execPostCommand(cmdStr, t, file, timeout)
 	tail := output

@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/Felix2yu/qbhive/internal/config"
+	"github.com/Felix2yu/qbhive/internal/filemgr"
 	"github.com/Felix2yu/qbhive/internal/logger"
 	"github.com/Felix2yu/qbhive/internal/models"
 	"github.com/Felix2yu/qbhive/internal/notifier"
@@ -133,6 +134,55 @@ func TestValidateConfig_RegexCompilation(t *testing.T) {
 	cfg.RSS.Feeds[0].Rules = []models.RSSRule{{ID: "r1", Name: "kw", Mode: "keyword", Include: "[invalid"}}
 	if validateConfig(cfg) != "" {
 		t.Error("keyword mode should skip regex compile")
+	}
+}
+
+func TestValidateConfig_PostProcessModes(t *testing.T) {
+	// 命令行模式：启用后必须填命令
+	cfg := emptyAppCfg()
+	cfg.FileManager.PostProcess = models.PostProcessConfig{
+		Enabled: true, Mode: models.PostProcessModeCommand,
+	}
+	if !strings.Contains(validateConfig(cfg), "请填写要执行的命令") {
+		t.Error("命令行模式缺少命令应被拦截")
+	}
+	cfg.FileManager.PostProcess.Command = "true"
+	if msg := validateConfig(cfg); msg != "" {
+		t.Errorf("命令行模式应通过，got %q", msg)
+	}
+
+	// Permute 模式：预设必填、地址协议/输出目录/缩放范围都要校验
+	cfg.FileManager.PostProcess = models.PostProcessConfig{
+		Enabled: true, Mode: models.PostProcessModePermute,
+	}
+	if !strings.Contains(validateConfig(cfg), "预设 ID") {
+		t.Error("Permute 模式缺少预设应被拦截")
+	}
+	cfg.FileManager.PostProcess.Permute = models.PermuteConfig{
+		PresetID: "p1", MCPURL: "ftp://bad",
+	}
+	if !strings.Contains(validateConfig(cfg), "http:// 或 https://") {
+		t.Error("Permute MCP 地址协议错误应被拦截")
+	}
+	cfg.FileManager.PostProcess.Permute.MCPURL = "http://127.0.0.1:43871/mcp"
+	cfg.FileManager.PostProcess.Permute.DestinationFolder = "relative/dir"
+	if !strings.Contains(validateConfig(cfg), "绝对路径") {
+		t.Error("Permute 输出目录必须是绝对路径")
+	}
+	cfg.FileManager.PostProcess.Permute.DestinationFolder = "/tmp/out"
+	cfg.FileManager.PostProcess.Permute.ScalingPercentage = 2000
+	if !strings.Contains(validateConfig(cfg), "缩放百分比") {
+		t.Error("Permute 缩放范围错误应被拦截")
+	}
+	cfg.FileManager.PostProcess.Permute.ScalingPercentage = 50
+	if msg := validateConfig(cfg); msg != "" {
+		t.Errorf("Permute 模式应通过，got %q", msg)
+	}
+
+	// 未知模式永远拒绝，避免拼错一个词就静默退回命令行
+	cfg.FileManager.PostProcess.Mode = "permut"
+	if !strings.Contains(validateConfig(cfg), "命令行 / Permute MCP") {
+		t.Error("未知模式应被拦截")
 	}
 }
 
@@ -386,6 +436,89 @@ func TestSaveConfig_AppriseURLs_PlainTrimFilter(t *testing.T) {
 	}
 	if urls[2] != "mailto://a@b.c" {
 		t.Errorf("URL[2] wrong: %q", urls[2])
+	}
+}
+
+func TestSaveConfig_PreservesMaskedPermuteToken(t *testing.T) {
+	s := setupTestServer(t, "", "")
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	r.POST("/api/config", s.saveConfig)
+
+	s.cfg.Set(models.AppConfig{
+		FileManager: models.FileManagerConfig{
+			PostProcess: models.PostProcessConfig{
+				Mode: models.PostProcessModePermute,
+				Permute: models.PermuteConfig{
+					Token: "real-permute-token", PresetID: "p1",
+				},
+			},
+		},
+	})
+	_ = s.cfg.Save()
+
+	// 前端拿到的是掩码；MCP 地址留空表示「用默认」
+	body := `{"qbittorrent":{"url":"http://x"},"rss":{"enabled":true,"interval":15,"feeds":[]},"limiter":{"enabled":true,"interval":10,"rules":[]},"fileManager":{"enabled":false,"postProcess":{"enabled":false,"mode":"permute","permute":{"mcpUrl":"","token":"********","presetId":"p1"}}},"notifier":{"enabled":false}}`
+	w := httptest.NewRecorder()
+	req, _ := http.NewRequest("POST", "/api/config", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(w, req)
+	if w.Code != 200 {
+		t.Fatalf("expected 200, got %d %s", w.Code, w.Body.String())
+	}
+	got := s.cfg.Get().FileManager.PostProcess.Permute
+	if got.Token != "real-permute-token" {
+		t.Errorf("掩码令牌应保留原值，got %q", got.Token)
+	}
+	if got.MCPURL != models.DefaultPermuteMCPURL {
+		t.Errorf("留空的 MCP 地址应落默认端点，got %q", got.MCPURL)
+	}
+}
+
+// 「读取预设」允许直接用表单里尚未保存的地址与令牌测试连通性。
+func TestPostProcessPermutePresets_Handler(t *testing.T) {
+	mcp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Method string `json:"method"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if req.Method == "notifications/initialized" {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if req.Method == "initialize" {
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":2,"result":{"structuredContent":{"presets":[{"id":"p1","name":"HEVC - 50%","output_type":"video","file_extension":"mov"}]}}}`))
+	}))
+	defer mcp.Close()
+
+	s := setupTestServer(t, "", "")
+	s.fileMgr = &filemgr.Manager{}
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	r.POST("/api/filemgr/permute/presets", s.postProcessPermutePresets)
+
+	body := `{"mcpUrl":"` + mcp.URL + `","token":"form-token"}`
+	w := httptest.NewRecorder()
+	req, _ := http.NewRequest("POST", "/api/filemgr/permute/presets", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(w, req)
+	if w.Code != 200 {
+		t.Fatalf("expected 200, got %d %s", w.Code, w.Body.String())
+	}
+	var resp models.APIResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if !resp.Success {
+		t.Fatalf("读取预设应成功：%s", resp.Message)
+	}
+	b, _ := json.Marshal(resp.Data)
+	if !strings.Contains(string(b), `"p1"`) || !strings.Contains(string(b), "HEVC") {
+		t.Errorf("预设数据不对：%s", b)
 	}
 }
 

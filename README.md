@@ -51,16 +51,17 @@ qBittorrent 的 Web 管理面板与自动化工具箱：一个单二进制、零
 - **AI 格式化**（可选）：正则清洗后调用 OpenAI 兼容接口二次美化文件名，支持本地（Ollama 等）与云端多通道切换、自定义提示词；每任务只调用一次，失败自动降级为仅正则清洗
 - **安全护栏**：保留扩展名、结果非空、不含非法字符；目标已存在时自动加 `_hash8` 兜底名，仍冲突则跳过——**任何情况下绝不覆盖、不删除已有文件**
 - **审计与回退**：每次自动重命名记录在 `data/filemgr_audit.jsonl`，网页「文件」页可查看（时间 / 任务 / 变更 / 方式 / 状态）并一键回退
-- **转码后处理**（下载完成即跑一次外部命令）：按 qB 报告的任务文件列表，对每个命中白名单的视频文件各跑一条
-  shell 命令，典型是调用 macOS 快捷指令转码；可按任务的**分类 / 标签**过滤（包含 + 排除），全服务同时只跑一条命令、
-  其余文件排队，命令在后台异步执行、不阻塞扫描，失败退避重试 2 次后放弃，已派发的文件不会重复跑（重启同样）；
-  设置页可填测试路径「运行一次」验证命令本身
+- **转码后处理**（下载完成即转码一次）：按 qB 报告的任务文件列表，对每个命中白名单的视频文件各处理一次。
+  支持两种执行方式：**命令行**（典型是调用 macOS 快捷指令）或 **Permute MCP**（直接提交给本机 Permute 的
+  MCP 服务，产物路径由 MCP 返回）；可按任务的**分类 / 标签**过滤（包含 + 排除），全服务同时只跑一条转码任务、
+  其余文件排队，任务在后台异步执行、不阻塞扫描，失败退避重试 2 次后放弃，已派发的文件不会重复跑（重启同样）；
+  设置页可填测试路径「运行一次」验证配置本身
 - **批量重命名（模板）**：「文件」页选任务 → 输入模板 → 预览 → 执行。变量：`{date}` 完成日期、
   `{type}` 类型分类（video/audio/image/archive/doc/other）、`{index}` 任务内序号、
   `{orig}` 原文件名、`{title}` 任务名；仅重命名文件名（扩展名保留），目录名不变；
   执行时按当前文件列表重新计算，同样写入审计日志、可回退
 
-### 转码后处理（示例：Permute）
+### 转码后处理（命令行示例：Permute 快捷指令）
 
 下载完成后，对该任务文件列表里每个命中白名单的视频文件各跑一条 shell 命令。设置页
 「文件管理 → 转码后处理」里填：
@@ -134,10 +135,11 @@ exec /usr/bin/shortcuts run "Permute HEVC" -i "$1"
 - macOS 的 `/bin/sh`（bash 3.2）在 `set -u` 下会把 `"$NAME"「` 这种**紧跟全角标点**的
   变量引用当成 `NAME「` 报 `unbound variable`，变量后接中文标点一律写 `${NAME}`。
 
-**按大小清理（可选，默认关闭）**：命令成功后比较「产物 vs 原片」——产物更小就删原片
-保留产物，产物更大就保留原片并删产物。产物要同时满足「与原片同目录、**与原片同名**
-（只换扩展名）、mtime 不早于命令开始时刻」才被认下来，找不到产物就不动任何文件；
-产物小于原片 5%（疑似半成品）时两边都不删。
+**按大小清理（可选，默认关闭）**：转码成功后比较「产物 vs 原片」——产物更小就删原片
+保留产物，产物更大就保留原片并删产物。命令行模式下产物要同时满足「与原片同目录、
+**与原片同名**（只换扩展名）、mtime 不早于命令开始时刻」才被认下来；Permute MCP 模式
+直接用 MCP 返回的产物路径。找不到可用产物就不动任何文件；产物小于原片 5%（疑似半成品）
+时两边都不删。
 加「同名」这条是因为文件可能散在共享分类根：只按「同目录 + 新文件」认产物，
 会把别的任务刚下完的片子当成产物，进而删掉原片或删掉别人的文件。
 删除会写进「文件」页审计日志（状态 `已删除`，不可回退）。⚠️ 删掉原片会让 qB 认为种子缺文件，
@@ -156,6 +158,30 @@ exec /usr/bin/shortcuts run "Permute HEVC" -i "$1"
 校验器缺失或产物校验不通过时，**一个文件都不删**（原片完整保留，日志里写明原因）。
 未通过校验的产物也保留，不做二次删除——「删不掉的视频」比「多一个占空间的文件」安全。
 关闭该选项（设置页「删除前校验产物」）会退回到纯按大小判定。
+
+### 转码后处理（Permute MCP，无需快捷指令）
+
+Permute 4 自带一个本机 MCP 服务（默认 `http://127.0.0.1:43871/mcp`，认证走
+`Authorization: Bearer <token>`）。如果已经在用 Claude Code 之类的客户端连接它
+（`claude mcp add --transport http permute http://127.0.0.1:43871/mcp --header "Authorization: Bearer <token>"`），
+可以直接把同一个地址与令牌填进 QBHive，让下载完成后由 QBHive 提交转码，不必再维护快捷指令：
+
+1. 设置 → 文件管理 → 转码后处理 → 执行方式选 **Permute MCP**
+2. 填 **MCP 地址**（留空即默认端点）与 **访问令牌**
+3. 点 **读取预设** 拉取预设列表，选一个（例如 `HEVC - 50%`；保存的是预设 ID）
+4. 可选：**产物输出目录**（留空与原片同目录）、缩放百分比、视频/音频码率
+
+行为与命令行模式一致：按任务文件列表逐个派发、全服务串行、分类/标签过滤、失败退避重试、
+`timeout` 作为总预算（`0` 不限）。区别在于：
+
+- QBHive 调用 MCP 的 `convert` 提交任务，未完成就每 60 秒用 `get_job` 轮询一次；
+  产物路径以 Permute 返回的 `outputs` 为准，**不会自己猜文件名**
+- 「按大小清理产物」直接用这些真实产物路径（可以输出到别的目录、也可以被 Permute 自动改名），
+  删除前仍会过 ffprobe 校验
+- Permute 自己需要先配好 FFmpeg：若返回 `FFmpeg is not available`，按提示到
+  **Permute → Settings → Binaries** 指定 FFmpeg 即可
+- Permute 与 QBHive 必须看到**同一份磁盘**：MCP 传过去的是本机绝对路径，qB 跑在
+  另一台机器/容器里时，两边路径要对得上（或在两边挂同一个卷）
 
 ### 任务移除与留存账本
 转码清理掉原片后，qB 里留下一个 `missingFiles` 的任务壳。实测那台服务器 **7283 条任务里 7155 条
@@ -402,14 +428,21 @@ go build -o qbhive ./cmd/server
 | `fileManager.aiActive` | 当前使用的 AI 通道 ID；未指定时用第一个启用的通道 |
 | `fileManager.aiChannels[]` | OpenAI 兼容通道（`baseURL`/`apiKey`/`model`/`prompt`），本地与云端皆可；`prompt` 为空用内置默认，支持 `{files}`/`{torrent}` 变量，≤4000 字符 |
 | `fileManager.postProcess.enabled` | 下载完成后处理开关（默认关闭，可与自动归档并存） |
-| `fileManager.postProcess.command` | 单行 shell 命令，走 `sh -c`；支持 `{file}`/`{dir}`/`{name}`/`{category}`/`{tags}`/`{savepath}` 占位符，以及同名大写环境变量 `$FILE`/`$DIR`/`$NAME`/`$CATEGORY`/`$TAGS`/`$SAVEPATH`（`$TAGS` 是 qB 的逗号分隔标签原值） |
+| `fileManager.postProcess.mode` | 执行方式：`command`（缺省，命令行）/ `permute`（Permute MCP）。老配置缺这个键时按 `command` 处理 |
+| `fileManager.postProcess.command` | 命令行模式：单行 shell 命令，走 `sh -c`；支持 `{file}`/`{dir}`/`{name}`/`{category}`/`{tags}`/`{savepath}` 占位符，以及同名大写环境变量 `$FILE`/`$DIR`/`$NAME`/`$CATEGORY`/`$TAGS`/`$SAVEPATH`（`$TAGS` 是 qB 的逗号分隔标签原值） |
+| `fileManager.postProcess.permute.mcpUrl` | Permute MCP 地址，留空用 `http://127.0.0.1:43871/mcp` |
+| `fileManager.postProcess.permute.token` | Permute MCP 的 Bearer 令牌（配置接口读取时掩码为 `********`） |
+| `fileManager.postProcess.permute.presetId` | Permute 预设 ID（来自 MCP 的 `list_presets`，设置页可一键读取） |
+| `fileManager.postProcess.permute.destinationFolder` | 产物输出目录（绝对路径），留空表示与原片同目录 |
+| `fileManager.postProcess.permute.scalingPercentage` | 可选缩放百分比（如 `50`），`0` 表示沿用预设默认 |
+| `fileManager.postProcess.permute.bitrate` / `audioBitrate` | 可选视频/音频码率覆盖（kbit/s），`0` 表示沿用预设默认 |
 | `fileManager.postProcess.extensions` | 扩展名白名单（多条用逗号分隔、不写点，分隔符兼容 `, ， 、 ; ； |` 与换行），留空表示不过滤 |
 | `fileManager.postProcess.categoryInclude` | 分类白名单（不区分大小写，分隔符兼容 `, ， 、 ; ； |` 与换行），留空表示不按分类过滤；未分类的任务不命中任何白名单 |
 | `fileManager.postProcess.categoryExclude` | 分类黑名单（分隔符兼容 `, ， 、 ; ； |` 与换行），命中的任务整任务跳过转码，优先级高于包含 |
 | `fileManager.postProcess.tagInclude` | 标签白名单（分隔符兼容 `, ， 、 ; ； |` 与换行），任务标签命中任意一个即转；留空表示不按标签过滤 |
 | `fileManager.postProcess.tagExclude` | 标签黑名单（分隔符兼容 `, ， 、 ; ； |` 与换行），任务标签命中任意一个即整任务跳过，优先级高于包含 |
-| `fileManager.postProcess.timeout` | 命令总超时秒数，`0` 表示不限 |
-| `fileManager.postProcess.sizePrune` | 命令成功后按大小二选一清理（产物更小则删原片，否则保留原片删产物） |
+| `fileManager.postProcess.timeout` | 转码总预算秒数（两种模式共用，含重试），`0` 表示不限 |
+| `fileManager.postProcess.sizePrune` | 转码成功后按大小二选一清理（产物更小则删原片，否则保留原片删产物）；Permute 模式用 MCP 返回的产物路径判定 |
 | `fileManager.postProcess.verify` | 删原片前用 ffprobe 校验产物是否真能解出视频流（`true`/`false`，缺省按 `true`）。校验不通过或找不到 ffprobe 则不删任何文件 |
 | `fileManager.postProcess.probePath` | ffprobe 绝对路径，留空自动探测（默认按 `PATH → /opt/homebrew/bin → /usr/local/bin → /usr/bin` 找） |
 | `archive.enabled` | 任务移除扫描开关（默认关闭）。开启后把文件处理完毕的完成任务从 qB 移除、**磁盘文件一个不动**，元数据与磁链写进账本 |

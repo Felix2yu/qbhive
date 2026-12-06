@@ -210,24 +210,36 @@ type FileManagerConfig struct {
 	AIEnabled   bool              `json:"aiEnabled"`
 	AIChannels  []AIChannel       `json:"aiChannels,omitempty"` // AI 通道列表（本地 / 云端皆可）
 	AIActive    string            `json:"aiActive"`             // 当前使用的通道 ID
-	PostProcess PostProcessConfig `json:"postProcess"`          // 下载完成后的外部命令后处理
+	PostProcess PostProcessConfig `json:"postProcess"`          // 下载完成后的转码后处理（命令行或 Permute MCP）
 }
 
-// PostProcessConfig 下载完成后的外部命令后处理（例如调用 macOS 快捷指令启动
-// Permute 转码）。目标文件取自 qB 的任务文件列表（/torrents/files），命中白名单的
-// 每个视频各派发一次、全局一次只跑一条命令；归档还在异步移动时先让路，
-// 保证命令拿到的是最终路径。
+const (
+	// PostProcessModeCommand 通过 /bin/sh -c 执行用户配置的命令行（旧行为，缺省值）
+	PostProcessModeCommand = "command"
+	// PostProcessModePermute 通过本机 Permute 的 MCP 服务直接提交转码任务
+	PostProcessModePermute = "permute"
+	// DefaultPermuteMCPURL Permute MCP 的默认 Streamable HTTP 端点
+	DefaultPermuteMCPURL = "http://127.0.0.1:43871/mcp"
+)
+
+// PostProcessConfig 下载完成后的转码后处理。目标文件取自 qB 的任务文件列表
+// （/torrents/files），命中白名单的每个视频各派发一次、全局一次只跑一条；
+// 归档还在异步移动时先让路，保证拿到的是最终路径。
 //
-// Command 是单行 shell 命令，走 /bin/sh -c 执行，因此可以自己写引号、管道、
-// 环境变量展开。同时提供两套取值方式：
+// 两种执行模式：
 //
-//   - 占位符：{file} {dir} {name} {category} {tags} {savepath}，会被替换成**加了单引号的
-//     字面量**（含空格与中文的路径也安全），适合直接拼命令
-//   - 环境变量：$FILE $DIR $NAME $CATEGORY $TAGS $SAVEPATH，值原样传入不做任何处理，
-//     适合用户自己用双引号包裹（如 "$FILE"）的场景。$TAGS 是 qB 的逗号分隔标签原值
-//     （如 "转码,1080p"），无标签时为空串
+//   - command（缺省）：Command 是单行 shell 命令，走 /bin/sh -c 执行。典型用法是
+//     调用 macOS 快捷指令启动 Permute。支持占位符 {file} {dir} {name} {category}
+//     {tags} {savepath}（替换成加了单引号的字面量）与环境变量 $FILE $DIR $NAME
+//     $CATEGORY $TAGS $SAVEPATH（原样传入）。
+//   - permute：通过 Permute 的 MCP 服务（默认 http://127.0.0.1:43871/mcp）提交
+//     convert 任务并轮询 get_job，由 Permute 自己维护转码队列。产物路径由 MCP
+//     返回，因此「按大小清理」能直接对真实产物判定，不依赖同目录同名的命名约定。
 type PostProcessConfig struct {
 	Enabled bool `json:"enabled"`
+	// Mode 执行模式：command（缺省，命令行）或 permute（Permute MCP）。
+	// 老配置文件没有这个键时按 command 处理，升级后行为不变。
+	Mode string `json:"mode,omitempty"`
 	// Command 单行 shell 命令模板，如
 	// /usr/bin/shortcuts run "Permute HEVC 50% 缩放" -i "$FILE"
 	Command string `json:"command"`
@@ -246,10 +258,12 @@ type PostProcessConfig struct {
 	// TagExclude 标签黑名单（逗号分隔）：任务标签里命中任意一项就整任务跳过转码，
 	// 优先级高于白名单。
 	TagExclude string `json:"tagExclude,omitempty"`
-	// Timeout 单次命令超时秒数，0 表示不限
+	// Timeout 单次转码的总预算秒数（两种模式共用，含重试），0 表示不限
 	Timeout int `json:"timeout"`
-	// SizePrune 命令成功后按大小二选一清理：产物比源文件小则删源文件保留产物，
-	// 产物比源文件大则保留源文件并删掉产物。删除动作会写审计日志（不可回退）
+	// SizePrune 转码成功后按大小二选一清理：产物比源文件小则删源文件保留产物，
+	// 产物比源文件大则保留源文件并删掉产物。删除动作会写审计日志（不可回退）。
+	// 命令行模式按「同目录 + 同主名 + 新文件」发现产物；Permute 模式直接用 MCP
+	// 返回的 outputs，因此输出到别的目录或被 Permute 改名也能正确判定。
 	SizePrune bool `json:"sizePrune"`
 	// Verify 删除源文件之前先用 ffprobe 校验产物是不是真能解出视频流。
 	//
@@ -268,6 +282,40 @@ type PostProcessConfig struct {
 	// /usr/local/bin → /usr/bin 的顺序自动探测）。Homebrew 装的 ffmpeg 若不在
 	// 当前登录 shell 的 PATH 里，就可以在这里填死路径。
 	ProbePath string `json:"probePath,omitempty"`
+	// Permute Mode=permute 时使用的 MCP 连接与转码参数。
+	Permute PermuteConfig `json:"permute"`
+}
+
+// EffectiveMode 返回实际生效的执行模式：空值与未知值都按 command 处理，
+// 保持对老配置文件的兼容（升级后不会因为缺 mode 键而停止转码）。
+func (pc PostProcessConfig) EffectiveMode() string {
+	if pc.Mode == PostProcessModePermute {
+		return PostProcessModePermute
+	}
+	return PostProcessModeCommand
+}
+
+// PermuteConfig 连接本机 Permute MCP 服务并提交转码任务所需的参数。
+//
+// Permute 的 MCP 端点默认是本机 Streamable HTTP（http://127.0.0.1:43871/mcp），
+// 认证走 Authorization: Bearer。convert 会立即在 Permute 队列里创建任务，
+// 未在 wait_seconds 内完成时再通过 get_job 轮询；产物路径以 MCP 返回的
+// outputs 为准（Permute 会挑一个不冲突的文件名，不能自己猜）。
+type PermuteConfig struct {
+	// MCPURL Permute MCP 的 Streamable HTTP 端点；留空使用 DefaultPermuteMCPURL
+	MCPURL string `json:"mcpUrl,omitempty"`
+	// Token 认证令牌（Authorization: Bearer）。配置接口读取时掩码为 ********
+	Token string `json:"token,omitempty"`
+	// PresetID Permute 预设 ID，来自 list_presets（如 HEVC - 50% 的 ID）
+	PresetID string `json:"presetId,omitempty"`
+	// DestinationFolder 产物输出目录，必须是绝对路径；留空表示与原片同目录
+	DestinationFolder string `json:"destinationFolder,omitempty"`
+	// ScalingPercentage 缩放百分比（如 50 表示缩到一半）；0 表示沿用预设默认
+	ScalingPercentage int `json:"scalingPercentage,omitempty"`
+	// Bitrate 视频码率（kbit/s），0 表示沿用预设默认；Permute 允许 300-100000
+	Bitrate int `json:"bitrate,omitempty"`
+	// AudioBitrate 音频码率（kbit/s），0 表示沿用预设默认；Permute 允许 20-512
+	AudioBitrate int `json:"audioBitrate,omitempty"`
 }
 
 // AIChannel OpenAI 兼容的 AI 通道配置（一个通道 = 一个 baseURL + model 组合，

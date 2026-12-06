@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -256,6 +257,7 @@ func (s *Server) Start(webRoot string) error {
 		api.POST("/filemgr/batch/preview", s.filemgrBatchPreview)
 		api.POST("/filemgr/batch/apply", s.filemgrBatchApply)
 		api.POST("/filemgr/postprocess/test", s.postProcessTest)
+		api.POST("/filemgr/permute/presets", s.postProcessPermutePresets)
 
 		// 自动分类：试算（只读，不写 qB、不落状态）
 		api.POST("/category/preview", s.categoryPreview)
@@ -327,6 +329,10 @@ func (s *Server) getConfig(c *gin.Context) {
 		if cfg.FileManager.AIChannels[i].APIKey != "" {
 			cfg.FileManager.AIChannels[i].APIKey = "********"
 		}
+	}
+	// Permute MCP 的 Bearer 令牌同样是凭据，前端只显示掩码；保存时按掩码/空值回退
+	if cfg.FileManager.PostProcess.Permute.Token != "" {
+		cfg.FileManager.PostProcess.Permute.Token = "********"
 	}
 	// AppriseURLs 不做掩码：掩码容易导致"用户改了又丢 / 没改又被固化"的各种状态不一致问题。
 	// 密码/APIKey 掩码是因为输入敏感、输错了要改回来；Apprise URL 是复制粘贴用的，
@@ -451,6 +457,44 @@ func validateConfig(in *models.AppConfig) string {
 		}
 		if len(ch.Prompt) > 4000 {
 			return fmt.Sprintf("AI 通道 %s 的提示词超过 4000 字符", ch.Name)
+		}
+	}
+	// 转码后处理：模式枚举与两种模式各自的必填项/取值范围
+	pp := &in.FileManager.PostProcess
+	switch pp.Mode {
+	case "", models.PostProcessModeCommand, models.PostProcessModePermute:
+	default:
+		return "转码后处理模式只能是 命令行 / Permute MCP"
+	}
+	if pp.Timeout < 0 {
+		return "后处理超时不能为负数"
+	}
+	if pp.Enabled {
+		switch pp.EffectiveMode() {
+		case models.PostProcessModeCommand:
+			if strings.TrimSpace(pp.Command) == "" {
+				return "后处理已启用，请填写要执行的命令"
+			}
+		case models.PostProcessModePermute:
+			if strings.TrimSpace(pp.Permute.PresetID) == "" {
+				return "Permute MCP 模式已启用，请选择或填写预设 ID"
+			}
+			if u := strings.TrimSpace(pp.Permute.MCPURL); u != "" &&
+				!(strings.HasPrefix(u, "http://") || strings.HasPrefix(u, "https://")) {
+				return "Permute MCP 地址必须以 http:// 或 https:// 开头"
+			}
+			if d := strings.TrimSpace(pp.Permute.DestinationFolder); d != "" && !filepath.IsAbs(d) {
+				return "Permute 产物输出目录必须是绝对路径"
+			}
+			if p := pp.Permute.ScalingPercentage; p < 0 || p > 1000 {
+				return "Permute 缩放百分比必须在 0-1000 之间（0 表示沿用预设）"
+			}
+			if b := pp.Permute.Bitrate; b != 0 && (b < 300 || b > 100000) {
+				return "Permute 视频码率必须在 300-100000 kbit/s 之间（0 表示沿用预设）"
+			}
+			if b := pp.Permute.AudioBitrate; b != 0 && (b < 20 || b > 512) {
+				return "Permute 音频码率必须在 20-512 kbit/s 之间（0 表示沿用预设）"
+			}
 		}
 	}
 	// 自动分类：间隔下限、规则条件与分类名合法性
@@ -620,6 +664,15 @@ func (s *Server) saveConfig(c *gin.Context) {
 		if strings.TrimSpace(ch.ID) == "" {
 			ch.ID = fmt.Sprintf("ai-%d-%s", time.Now().UnixMilli(), strings.ToLower(RandomID()[:6]))
 		}
+	}
+	// Permute MCP 令牌沿用「掩码/留空即保留原值」的规则，避免每次保存都被清掉
+	pt := &in.FileManager.PostProcess.Permute
+	if strings.TrimSpace(pt.Token) == "" || pt.Token == "********" {
+		pt.Token = cur.FileManager.PostProcess.Permute.Token
+	}
+	// MCP 地址留空时落成默认端点，UI 与配置文件里都能直接看到实际使用的地址
+	if strings.TrimSpace(pt.MCPURL) == "" {
+		pt.MCPURL = models.DefaultPermuteMCPURL
 	}
 	s.cfg.Set(in)
 	if err := s.cfg.Save(); err != nil {
@@ -1413,9 +1466,41 @@ func (s *Server) postProcessTest(c *gin.Context) {
 	}
 	c.JSON(200, models.APIResponse{
 		Success: true,
-		Message: "命令执行成功",
+		Message: "执行成功",
 		Data:    map[string]string{"exitCode": "0", "output": res.Output, "filter": filter},
 	})
+}
+
+// postProcessPermutePresets 读取 Permute MCP 的预设列表，供设置页选择。
+// 允许带上表单里尚未保存的地址/令牌：用户可以先测通再保存。
+func (s *Server) postProcessPermutePresets(c *gin.Context) {
+	if s.fileMgr == nil {
+		c.JSON(500, models.APIResponse{Success: false, Message: "文件管理模块未加载"})
+		return
+	}
+	var body struct {
+		MCPURL string `json:"mcpUrl"`
+		Token  string `json:"token"`
+	}
+	if err := c.ShouldBindJSON(&body); err != nil {
+		c.JSON(400, models.APIResponse{Success: false, Message: "参数错误"})
+		return
+	}
+	cur := s.cfg.Get().FileManager.PostProcess.Permute
+	mcpURL := strings.TrimSpace(body.MCPURL)
+	if mcpURL == "" {
+		mcpURL = cur.MCPURL
+	}
+	token := body.Token
+	if strings.TrimSpace(token) == "" || token == "********" {
+		token = cur.Token
+	}
+	presets, err := s.fileMgr.ListPermutePresets(mcpURL, token)
+	if err != nil {
+		c.JSON(200, models.APIResponse{Success: false, Message: "读取 Permute 预设失败：" + err.Error()})
+		return
+	}
+	c.JSON(200, models.APIResponse{Success: true, Data: presets})
 }
 
 // archiveSearch 检索历史视图：留存账本 + qB 当前任务，按 info hash 合并。

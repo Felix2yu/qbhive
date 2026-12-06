@@ -107,6 +107,11 @@ func applyConfigDefaults(cfg *models.AppConfig) {
 		on := true
 		pp.Verify = &on
 	}
+	// Permute MCP 地址留空时补齐默认端点：设置页与配置文件里都能直接看到
+	// 实际使用的地址，不必靠「空值即默认」的隐式规则去猜。
+	if pp.Permute.MCPURL == "" {
+		pp.Permute.MCPURL = models.DefaultPermuteMCPURL
+	}
 	// 自动分类的「只处理未分类任务」同样是安全闸门：语义上默认开启，
 	// 老配置缺这个键时若落成 false，一轮扫描就会把用户手工整理好的分类全冲掉
 	ac := &cfg.AutoCategory

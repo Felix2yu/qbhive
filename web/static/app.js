@@ -334,7 +334,20 @@ function validateConfigJS(cfg) {
     // validateConfig 用 regexp.Compile 编译，非法时保存请求返回具体原因。
     const pp = fm.postProcess || {};
     if (pp.enabled) {
-      if (!((pp.command || "").trim())) return "后处理已启用，请填写要执行的命令";
+      const mode = pp.mode === "permute" ? "permute" : "command";
+      if (mode === "permute") {
+        const pm = pp.permute || {};
+        if (!((pm.presetId || "").trim())) return "Permute MCP 模式已启用，请选择或填写预设 ID";
+        const u = (pm.mcpUrl || "").trim();
+        if (u && !/^https?:\/\//.test(u)) return "Permute MCP 地址必须以 http:// 或 https:// 开头";
+        const dest = (pm.destinationFolder || "").trim();
+        if (dest && !dest.startsWith("/")) return "Permute 产物输出目录必须是绝对路径";
+        if ((pm.scalingPercentage || 0) < 0 || (pm.scalingPercentage || 0) > 1000) return "Permute 缩放百分比必须在 0-1000 之间";
+        if ((pm.bitrate || 0) !== 0 && ((pm.bitrate || 0) < 300 || (pm.bitrate || 0) > 100000)) return "Permute 视频码率必须在 300-100000 kbit/s 之间";
+        if ((pm.audioBitrate || 0) !== 0 && ((pm.audioBitrate || 0) < 20 || (pm.audioBitrate || 0) > 512)) return "Permute 音频码率必须在 20-512 kbit/s 之间";
+      } else if (!((pp.command || "").trim())) {
+        return "后处理已启用，请填写要执行的命令";
+      }
       if (pp.timeout < 0) return "后处理超时不能为负数";
       for (const e of (pp.extensions || "").split(LIST_SEP)) {
         const t = e.trim();
@@ -1457,7 +1470,16 @@ function syncFormToCfg() {
   if ($("#fm-pp-enabled")) {
     const pp = c.fileManager.postProcess || (c.fileManager.postProcess = {});
     pp.enabled = $("#fm-pp-enabled").checked;
+    pp.mode = $("#fm-pp-mode").value;
     pp.command = $("#fm-pp-cmd").value;
+    if (!pp.permute) pp.permute = {};
+    pp.permute.mcpUrl = ($("#fm-pp-mcp-url").value || "").trim();
+    pp.permute.token = $("#fm-pp-token").value || "";
+    pp.permute.presetId = ($("#fm-pp-preset").value || "").trim();
+    pp.permute.destinationFolder = ($("#fm-pp-dest").value || "").trim();
+    pp.permute.scalingPercentage = parseInt($("#fm-pp-scale").value || "0", 10) || 0;
+    pp.permute.bitrate = parseInt($("#fm-pp-bitrate").value || "0", 10) || 0;
+    pp.permute.audioBitrate = parseInt($("#fm-pp-audio-bitrate").value || "0", 10) || 0;
     pp.extensions = ($("#fm-pp-exts").value || "").trim();
     pp.categoryInclude = ($("#fm-pp-cat-inc").value || "").trim();
     pp.categoryExclude = ($("#fm-pp-cat-exc").value || "").trim();
@@ -1801,6 +1823,7 @@ async function renderSettings(root) {
   const sNotifyUrl = escapeHTML((cfg.notifier.appriseUrls || []).join("\n"));
   // 转码后处理：后端恒定返回该对象（无 omitempty），这里兜底成空对象免得取属性报错
   const pp = (cfg.fileManager && cfg.fileManager.postProcess) || {};
+  const pm = pp.permute || {};
   // 自动分类：老配置文件可能还没有这一段，兜底成默认结构
   const ac = cfg.autoCategory || { enabled: false, interval: 60, onlyIfEmpty: true, fallback: "", rules: [] };
   // 归档：同上。两个安全闸门（dryRun / exemptLostFiles）缺键视为开启，与后端一致
@@ -1982,13 +2005,45 @@ async function renderSettings(root) {
           title: "转码后处理",
           body: `
             ${field("启用", toggle(!!(pp.enabled), { id: "fm-pp-enabled" }),
-              `下载完成后按 qB 报告的任务文件列表逐个转码：命中扩展名白名单的<b>每个</b>视频文件都会跑一次命令（多文件种子、文件分散在共享分类根目录也一样）。全服务同时<b>只跑一条</b>命令，其余文件等下一轮扫描排队；已提交过的文件不会重复跑，重启也不会。归档关掉也照常触发——只要本项开着就会扫描。`)}
-            ${field("命令",
-              `<textarea id="fm-pp-cmd" class="ctrl mono auto-h" placeholder="/usr/bin/shortcuts run &#34;Permute HEVC 50%缩放&#34; -i &#34;$FILE&#34;">${escapeHTML(pp.command || "")}</textarea>`,
-              `单行 shell 命令（走 <code>sh -c</code>），可以自己写引号、管道。占位符 <code>{file}</code> <code>{dir}</code> <code>{name}</code> <code>{category}</code> <code>{tags}</code> <code>{savepath}</code> 会被替换成自动加好单引号的字面量；也可以直接用环境变量 <code>$FILE</code> <code>$DIR</code> <code>$NAME</code> <code>$CATEGORY</code> <code>$TAGS</code> <code>$SAVEPATH</code>。<code>$TAGS</code> 是任务在 qB 里的逗号分隔标签原值（无标签时为空串），脚本里可自行按标签挑快捷指令。示例中的 <code>$FILE</code> 一定要带双引号，路径含空格时才能拆开。<b>快捷指令名必须与 <code>shortcuts list</code> 命令的输出逐字符一致</b>，差一个空格就会「找不到快捷指令」。首次接入建议先用下面的「测试运行」验证快捷指令名与参数能不能跑通。`)}
+              `下载完成后按 qB 报告的任务文件列表逐个转码：命中扩展名白名单的<b>每个</b>视频文件都会处理一次（多文件种子、文件分散在共享分类根目录也一样）。全服务同时<b>只跑一条</b>转码任务，其余文件等下一轮扫描排队；已提交过的文件不会重复跑，重启也不会。归档关掉也照常触发——只要本项开着就会扫描。`)}
+            ${field("执行方式", `<select id="fm-pp-mode" class="ctrl">
+              <option value="command"${pp.mode !== "permute" ? " selected" : ""}>命令行 / 快捷指令</option>
+              <option value="permute"${pp.mode === "permute" ? " selected" : ""}>Permute MCP（本机服务）</option>
+            </select>`,
+              "命令行模式兼容原有配置；Permute MCP 模式直接通过 Permute 自带的 MCP 服务提交转码，无需再维护快捷指令。")}
+            <div id="fm-pp-command-fields">
+              ${field("命令",
+                `<textarea id="fm-pp-cmd" class="ctrl mono auto-h" placeholder="/usr/bin/shortcuts run &#34;Permute HEVC 50%缩放&#34; -i &#34;$FILE&#34;">${escapeHTML(pp.command || "")}</textarea>`,
+                `单行 shell 命令（走 <code>sh -c</code>），可以自己写引号、管道。占位符 <code>{file}</code> <code>{dir}</code> <code>{name}</code> <code>{category}</code> <code>{tags}</code> <code>{savepath}</code> 会被替换成自动加好单引号的字面量；也可以直接用环境变量 <code>$FILE</code> <code>$DIR</code> <code>$NAME</code> <code>$CATEGORY</code> <code>$TAGS</code> <code>$SAVEPATH</code>。<code>$TAGS</code> 是任务在 qB 里的逗号分隔标签原值（无标签时为空串），脚本里可自行按标签挑快捷指令。示例中的 <code>$FILE</code> 一定要带双引号，路径含空格时才能拆开。<b>快捷指令名必须与 <code>shortcuts list</code> 命令的输出逐字符一致</b>，差一个空格就会「找不到快捷指令」。首次接入建议先用下面的「测试运行」验证快捷指令名与参数能不能跑通。`)}
+            </div>
+            <div id="fm-pp-permute-fields">
+              ${field("MCP 地址",
+                `<input type="text" id="fm-pp-mcp-url" class="ctrl mono" value="${escapeHTML(pm.mcpUrl || "")}" placeholder="http://127.0.0.1:43871/mcp" />`,
+                "Permute 的 MCP 服务地址，留空使用默认的 <code>http://127.0.0.1:43871/mcp</code>。地址与令牌只在保存后参与自动转码；下面的「读取预设」可以直接用当前表单值测试连通性。")}
+              ${field("访问令牌",
+                `<input type="password" id="fm-pp-token" class="ctrl mono" value="${escapeHTML(pm.token || "")}" placeholder="已隐藏，留空则不修改" autocomplete="off" />`,
+                "与 <code>Authorization: Bearer</code> 对应的令牌。该值属于凭据，接口返回时会显示成掩码；留空保存会保留原值。")}
+              ${field("预设",
+                `<div class="controls">
+                  <input type="text" id="fm-pp-preset" list="fm-pp-preset-list" class="ctrl mono" value="${escapeHTML(pm.presetId || "")}" placeholder="点右侧读取，或直接填预设 ID" />
+                  <datalist id="fm-pp-preset-list"></datalist>
+                  <button class="btn" id="fm-pp-presets" type="button">读取预设</button>
+                </div>`,
+                "预设决定输出格式与编码（例如 <code>HEVC - 50%</code>）。点「读取预设」从当前 MCP 服务读取全部预设，列表会标注输出类型（视频/音频/图片），下拉里显示名称、保存的是预设 ID。")}
+              ${field("产物输出目录",
+                `<input type="text" id="fm-pp-dest" class="ctrl mono" value="${escapeHTML(pm.destinationFolder || "")}" placeholder="留空表示与原始文件同目录" />`,
+                "必须是绝对路径。留空时产物写到原片同目录，由 Permute 自动挑一个不冲突的文件名；也可以指定专门目录（如 <code>/Volumes/Media/转码</code>）。")}
+              ${field("缩放与码率",
+                `<div class="split">
+                  <input type="number" id="fm-pp-scale" value="${pm.scalingPercentage || 0}" min="0" max="1000" placeholder="缩放 %">
+                  <input type="number" id="fm-pp-bitrate" value="${pm.bitrate || 0}" min="0" max="100000" placeholder="视频码率 kbit/s">
+                  <input type="number" id="fm-pp-audio-bitrate" value="${pm.audioBitrate || 0}" min="0" max="512" placeholder="音频码率 kbit/s">
+                </div>`,
+                "三项都可留 <code>0</code> 表示沿用预设默认。缩放填 <code>50</code> 即缩到一半；码率是可选覆盖项，预设不支持时 Permute 会报错，按提示清空或换预设即可。")}
+            </div>
             ${field("扩展名白名单",
               `<input type="text" id="fm-pp-exts" class="ctrl w-sm" value="${escapeHTML(pp.extensions || "")}" placeholder="mov,m4v,mkv,mp4">`,
-              "多条用逗号分隔、不写点（<code>, ， 、 ; ； |</code> 与换行都当分隔符）；只有命中这些扩展名的文件才执行，留空表示不过滤（非视频也会跑命令）。")}
+              "多条用逗号分隔、不写点（<code>, ， 、 ; ； |</code> 与换行都当分隔符）；只有命中这些扩展名的文件才处理，留空表示不过滤（非视频也会提交）。")}
             ${field("分类过滤",
               `<div class="split">
                 <input type="text" id="fm-pp-cat-inc" value="${escapeHTML(pp.categoryInclude || "")}" placeholder="只转这些分类，例：动漫, 剧集">
@@ -2003,9 +2058,9 @@ async function renderSettings(root) {
               "<b>左框只转、右框不转</b>。任务带多个标签时<b>命中任意一个即算</b>，不要求全部命中；<b>无标签的任务不命中左框</b>。典型用法是反向 opt-in：左框填 <code>转码</code>，只有手动打了 <code>转码</code> 标签的任务才会转。其余语义、优先级与分类过滤一致。")}
             ${field("超时",
               `<div class="controls"><input type="number" id="fm-pp-timeout" class="w-xs" value="${pp.timeout || 0}" min="0"><span class="unit">秒</span></div>`,
-              "0 表示不限。转码动辄几十分钟，默认不限即可；命令失败会退避重试 2 次后放弃。")}
+              "0 表示不限，也是两种模式共用的<b>总预算</b>。转码动辄几十分钟，默认不限即可；失败会退避重试 2 次后放弃。Permute 模式下单次等待被切成 60 秒一段轮询，总预算到点就停止等待。")}
             ${field("按大小清理产物", toggle(!!(pp.sizePrune), { id: "fm-pp-prune" }),
-              "命令成功后：产物比原片<b>小</b>就删掉原片保留产物，产物比原片<b>大</b>就保留原片、删掉产物。产物必须同时满足「同目录、与原片<b>同名</b>（只换扩展名）、且不早于命令开始时刻」才算数——文件分散在共享分类根目录时，只按「同目录新文件」认产物会把别的任务刚下完的片子当成产物删掉。找不到产物就不动任何文件。删除会写进「文件」页审计日志，<b>不可回退</b>；删掉原片会让 qB 认为种子缺文件。")}
+              "转码成功后：产物比原片<b>小</b>就删掉原片保留产物，产物比原片<b>大</b>就保留原片、删掉产物。<b>命令行模式</b>按「同目录、与原片同名（只换扩展名）、且不早于开始时刻」发现产物；<b>Permute MCP 模式</b>直接用 MCP 返回的产物路径，所以输出到别的目录、或 Permute 自动改名都能正确判定。找不到可用产物就不动任何文件。删除会写进「文件」页审计日志，<b>不可回退</b>；删掉原片会让 qB 认为种子缺文件。")}
             ${field("删除前校验产物", toggle(pp.verify !== false, { id: "fm-pp-verify" }),
               "开启后（默认），删原片之前先用 <code>ffprobe</code> 确认产物确实能解析出视频流：<b>命令返回 0 不等于产物可用</b>——转码被中断、封装损坏留下的小文件照样会被当成成功。校验不通过、或本机找不到 ffprobe，就一个文件都不删。关掉则退回纯按大小判定。")}
             ${field("ffprobe 路径",
@@ -2018,7 +2073,7 @@ async function renderSettings(root) {
                 <input type="text" id="fm-pp-test-tags" class="w-sm" placeholder="模拟标签，例：转码,1080p">
                 <button class="btn" id="fm-pp-test">运行一次</button>
               </div>`,
-              "用当前命令对指定文件跑一次，展示退出码与输出尾部。<b>不会</b>触发上面的大小清理，纯粹验证命令本身。分类/标签是选填的模拟值：会原样交给命令的 <code>$CATEGORY</code> / <code>$TAGS</code>，方便验证脚本里按分类、标签分派的分支；结果里另外回报<b>按上面的名单这一组会不会被转码</b>（只是回报，本次命令照样跑；名单改动要先保存才参与判定）。")}
+              "按<b>已保存</b>的执行方式对指定文件真跑一次（表单改完先点保存，再测试）：命令行模式展示退出码与输出尾部；Permute MCP 模式会提交一次转码并列出产物路径。<b>不会</b>触发上面的大小清理，纯粹验证配置本身。分类/标签是选填的模拟值：命令行模式下会原样交给 <code>$CATEGORY</code> / <code>$TAGS</code>，方便验证脚本里的分派分支；结果里另外回报<b>按上面的名单这一组会不会被转码</b>（只是回报，本次照样跑；名单改动同样要先保存才参与判定）。<b>测试运行是同步等待</b>：Permute 模式下没填超时时最多等约 120 秒，长视频必然超时——超时后任务仍在 Permute 里继续，建议短视频用这里验证、长视频直接看正式任务日志。")}
             <pre class="pp-out" id="fm-pp-out"></pre>
           `,
         })}
@@ -2202,6 +2257,54 @@ async function renderSettings(root) {
   };
   proxyMode.addEventListener("change", syncProxyUI);
   syncProxyUI();
+
+  // 转码后处理：按执行方式切换「命令行 / Permute MCP」两组字段
+  const ppModeEl = $("#fm-pp-mode");
+  if (ppModeEl) {
+    const syncPostMode = () => {
+      const isPermute = ppModeEl.value === "permute";
+      const cmdBox = $("#fm-pp-command-fields");
+      const permuteBox = $("#fm-pp-permute-fields");
+      if (cmdBox) cmdBox.hidden = isPermute;
+      if (permuteBox) permuteBox.hidden = !isPermute;
+    };
+    ppModeEl.addEventListener("change", syncPostMode);
+    syncPostMode();
+  }
+
+  const ppPresetBtn = $("#fm-pp-presets");
+  if (ppPresetBtn) {
+    ppPresetBtn.onclick = async () => {
+      const out = $("#fm-pp-out");
+      const listEl = $("#fm-pp-preset-list");
+      ppPresetBtn.disabled = true;
+      if (out) out.textContent = "正在读取 Permute 预设…";
+      const r = await api("POST", "/filemgr/permute/presets", {
+        mcpUrl: ($("#fm-pp-mcp-url").value || "").trim(),
+        token: $("#fm-pp-token").value || "",
+      });
+      ppPresetBtn.disabled = false;
+      if (!r.success) {
+        if (out) out.textContent = r.message || "读取 Permute 预设失败";
+        toast(r.message || "读取 Permute 预设失败", "err");
+        return;
+      }
+      const list = r.data || [];
+      const typeLabel = { video: "视频", audio: "音频", image: "图片" };
+      if (listEl) {
+        listEl.innerHTML = list.map(p => {
+          const ext = p.file_extension ? ` .${escapeHTML(p.file_extension)}` : "";
+          const kind = typeLabel[p.output_type] || p.output_type || "其他";
+          return `<option value="${escapeHTML(p.id)}" label="[${kind}] ${escapeHTML(p.name || p.id)}${ext}"></option>`;
+        }).join("");
+      }
+      // 刻意不自动选中第一个：列表第一位常是音频/图片预设（如 AAC），
+      // 选错会产出非视频文件。让用户看清类型标签后自己选。
+      const lines = list.map(p => `[${typeLabel[p.output_type] || p.output_type || "其他"}] ${p.name || p.id}  →  ${p.id}`);
+      if (out) out.textContent = `已读取 ${list.length} 个预设。\n${lines.join("\n")}`;
+      toast(`已读取 ${list.length} 个预设`, "ok");
+    };
+  }
 
   // 守卫四档的动作边界差别很大（最高档会删文件），选完立刻说清当前档到底做什么
   const guardMode = $("#ar-guard-mode"), guardDesc = $("#ar-guard-desc");
