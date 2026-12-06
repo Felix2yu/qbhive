@@ -790,6 +790,38 @@ func (c *Client) AddTorrent(torrentData []byte, savePath, category, tags string,
 	return nil
 }
 
+// AddTorrentURL 通过 magnet / http(s) 链接添加任务（qB 的 `urls` 字段，可换行分隔多个）。
+func (c *Client) AddTorrentURL(urls, savePath, category, tags string, stopped bool) error {
+	form := url.Values{}
+	form.Set("urls", urls)
+	if savePath != "" {
+		form.Set("savepath", savePath)
+	}
+	if category != "" {
+		form.Set("category", category)
+	}
+	if tags != "" {
+		form.Set("tags", tags)
+	}
+	stoppedStr := "false"
+	if stopped {
+		stoppedStr = "true"
+	}
+	form.Set("stopped", stoppedStr)
+
+	resp, err := c.do("POST", "/api/v2/torrents/add", strings.NewReader(form.Encode()),
+		"application/x-www-form-urlencoded")
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("添加链接失败 status=%d body=%s", resp.StatusCode, string(b))
+	}
+	return nil
+}
+
 // torrentHashes 返回当前全部任务的 hash 集合；拉取失败时返回 nil（调用方据此降级）
 func (c *Client) torrentHashes() map[string]bool {
 	list, err := c.GetTorrents("", "", "")

@@ -235,6 +235,7 @@ func (s *Server) Start(webRoot string) error {
 		api.GET("/torrents", s.listTorrents)
 		api.GET("/debug/qb-raw", s.debugQBRaw)
 		api.GET("/torrents/stats", s.torrentsStats)
+		api.POST("/torrents/add", s.addTorrent)
 		api.GET("/torrents/:hash/limit", s.getTorrentLimit)
 		api.POST("/torrents/:hash/limit", s.setTorrentLimit)
 		// 任务控制（暂停/恢复/校验、改分类标签、删除）——移动端应急操作入口
@@ -1080,6 +1081,50 @@ func (s *Server) invalidateTorrentCache() {
 	s.tcacheMu.Lock()
 	s.tcache = make(map[string]*cacheEntry)
 	s.tcacheMu.Unlock()
+}
+
+// addTorrent 通过 magnet / http(s) 链接新增任务（移动端补「添加下载」的能力）。
+func (s *Server) addTorrent(c *gin.Context) {
+	var body struct {
+		URLs     string `json:"urls"`
+		SavePath string `json:"save_path"`
+		Category string `json:"category"`
+		Tags     string `json:"tags"`
+		Stopped  bool   `json:"stopped"`
+	}
+	if err := c.ShouldBindJSON(&body); err != nil {
+		c.JSON(400, models.APIResponse{Success: false, Message: err.Error()})
+		return
+	}
+	urls := strings.TrimSpace(body.URLs)
+	if urls == "" {
+		c.JSON(400, models.APIResponse{Success: false, Message: "请填写磁力链接或种子地址"})
+		return
+	}
+	if len(urls) > 8192 {
+		c.JSON(400, models.APIResponse{Success: false, Message: "链接过长"})
+		return
+	}
+	for _, line := range strings.Split(urls, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		lower := strings.ToLower(line)
+		if !strings.HasPrefix(lower, "magnet:") &&
+			!strings.HasPrefix(lower, "http://") &&
+			!strings.HasPrefix(lower, "https://") {
+			c.JSON(400, models.APIResponse{Success: false, Message: "只支持 magnet 或 http(s) 链接"})
+			return
+		}
+	}
+	if err := s.qbClient.AddTorrentURL(strings.TrimSpace(body.URLs), body.SavePath, body.Category, body.Tags, body.Stopped); err != nil {
+		c.JSON(500, models.APIResponse{Success: false, Message: err.Error()})
+		return
+	}
+	s.invalidateTorrentCache()
+	logger.Info.Printf("添加任务：%d 个链接", len(strings.Split(strings.TrimSpace(body.URLs), "\n")))
+	c.JSON(200, models.APIResponse{Success: true, Message: "已提交到 qBittorrent"})
 }
 
 // torrentAction 单任务控制：暂停 / 恢复 / 强制校验。
