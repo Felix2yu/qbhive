@@ -589,6 +589,31 @@ func TestClient_AddTorrent_WithCategoryAndTags(t *testing.T) {
 	}
 }
 
+// AddTorrentURL 把 magnet/URL 写进 urls 字段，保存路径与停止标志一并下发
+func TestClient_AddTorrentURL_FormFields(t *testing.T) {
+	var mu sync.Mutex
+	var gotURLs, gotSave, gotStopped string
+	_, cli := newQBMock(t, nil, func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		mu.Lock()
+		gotURLs = r.FormValue("urls")
+		gotSave = r.FormValue("savepath")
+		gotStopped = r.FormValue("stopped")
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	})
+
+	magnet := "magnet:?xt=urn:btih:abc"
+	if err := cli.AddTorrentURL(magnet, "/dl", "", "", true); err != nil {
+		t.Fatalf("AddTorrentURL: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if gotURLs != magnet || gotSave != "/dl" || gotStopped != "true" {
+		t.Errorf("表单字段错误: urls=%q savepath=%q stopped=%q", gotURLs, gotSave, gotStopped)
+	}
+}
+
 // ============ applyLatestUploadLimit ============
 
 // API key 模式：请求应带 X-Webapi-Key 头（qB 只认这个，401 也不触发 cookie 重登）
