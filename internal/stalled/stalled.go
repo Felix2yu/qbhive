@@ -73,7 +73,6 @@ type Manager struct {
 	saveMu sync.Mutex
 
 	mu       sync.Mutex
-	notify   func(title, body string)
 	statePath string
 	auditPath string
 	// firstZero: hash → 首次观测到「状态+速度都符合条件」的时刻（Unix 秒）
@@ -84,8 +83,6 @@ type Manager struct {
 	activeSince map[string]int64
 	// lastNotify: hash → 上次告警时刻（Unix 秒），notify 档位去重
 	lastNotify map[string]int64
-	// lastBurst: 上次「本轮超限」告警时刻，避免每轮刷屏
-	lastBurst int64
 	audits      []auditEntry
 }
 
@@ -104,13 +101,6 @@ type auditEntry struct {
 
 // SetTorrentCache 注入共享任务快照（装配层在 Start 之前调用一次）
 func (m *Manager) SetTorrentCache(c *qb.TorrentCache) { m.torrentCache = c }
-
-// SetNotifier 注入通知通道，nil 时静默跳过
-func (m *Manager) SetNotifier(fn func(title, body string)) {
-	m.mu.Lock()
-	m.notify = fn
-	m.mu.Unlock()
-}
 
 func defaultPaths() (state, audit string) {
 	if cfg := os.Getenv("QBHIVE_CONFIG"); cfg != "" {
@@ -459,9 +449,8 @@ func (m *Manager) ScanNow() {
 			m.mu.Unlock()
 			notified++
 		}
-		if notified > 0 {
-			m.sendNotify(notified, targets)
-		}
+		// 不发通知：notify 档是周期性汇总，每轮都可能命中。逐条名单进审计
+		// （Action=notify），本轮条数进下面的汇总日志。
 	case models.StalledModePause, models.StalledModeDemote:
 		acted, failed, demoted = m.actBatch(targets, c, mode, now)
 	default:
@@ -469,7 +458,9 @@ func (m *Manager) ScanNow() {
 	}
 
 	if overCap > 0 {
-		m.notifyOverCap(now, len(cands), configuredCap, capN, queued, len(targets), overCap, c)
+		// 超限本身是刻意的（积压逐轮排空），但阈值配错同样表现为「每轮都超限」，
+		// 必须让人看得懂——写日志，不发通知：这类汇总每轮都可能命中。
+		logger.Warn.Printf("停滞回收：%s", overCapSummary(len(cands), configuredCap, capN, queued, len(targets), overCap))
 	}
 	if acted > 0 || failed > 0 || notified > 0 || demoted > 0 {
 		m.save()
@@ -552,29 +543,15 @@ func (m *Manager) clearClocks(hash string) {
 	m.mu.Unlock()
 }
 
-// notifyOverCap 候选超过单轮名额时告警。截断本身是刻意的（积压逐轮排空），
-// 但阈值配错同样表现为「每轮都超限」，必须让人看见，而不是只躺在日志里。
+// overCapSummary 候选超过单轮名额时的说明文案，只进日志、不发通知。
+// 截断本身是刻意的（积压逐轮排空），但阈值配错同样表现为「每轮都超限」，
+// 必须让人看得懂，而不是只有一串没有单位的数字。
 //
 // 必须区分「配置上限」与「本轮名额」：pause/demote 档会按排队任务数收紧名额
 // （要腾几个位置就处置几条）。旧文案把收紧后的数字称为「单轮上限」，配了 20
 // 却只有 1 个 queuedDL 的用户会误以为设置没生效。
 // queued < 0 表示 notify 档不受闸门约束。
-func (m *Manager) notifyOverCap(now int64, total, configuredCap, effectiveCap, queued, acted, over int, c models.StalledConfig) {
-	cd := int64(c.NotifyCooldownMinutes) * 60
-	if cd <= 0 {
-		cd = 60 * 60
-	}
-	m.mu.Lock()
-	fn := m.notify
-	if now-m.lastBurst < cd {
-		fn = nil
-	} else {
-		m.lastBurst = now
-	}
-	m.mu.Unlock()
-	if fn == nil {
-		return
-	}
+func overCapSummary(total, configuredCap, effectiveCap, queued, acted, over int) string {
 	body := fmt.Sprintf("本轮命中 %d 条长期零速任务，配置单轮上限 %d 条；", total, configuredCap)
 	if queued >= 0 && queued < configuredCap {
 		body += fmt.Sprintf("当前只有 %d 个任务排队等名额，本轮名额收紧到 %d 条，已处置 %d 条、剩 %d 条留待后续轮次。",
@@ -582,8 +559,7 @@ func (m *Manager) notifyOverCap(now int64, total, configuredCap, effectiveCap, q
 	} else {
 		body += fmt.Sprintf("本轮已处置 %d 条、剩 %d 条留待后续轮次。", acted, over)
 	}
-	body += "\n若持续出现，请核对零速时长门槛与速度阈值是否配得过宽。"
-	fn("♻️ 停滞回收本轮超限", body)
+	return body + "\n若持续出现，请核对零速时长门槛与速度阈值是否配得过宽。"
 }
 
 func (m *Manager) inCooldown(hash string, c models.StalledConfig, now int64) bool {
@@ -595,25 +571,6 @@ func (m *Manager) inCooldown(hash string, c models.StalledConfig, now int64) boo
 		cd = 60 * 60
 	}
 	return last > 0 && now-last < cd
-}
-
-func (m *Manager) sendNotify(n int, cands []candidate) {
-	m.mu.Lock()
-	fn := m.notify
-	m.mu.Unlock()
-	if fn == nil {
-		return
-	}
-	var lines []string
-	for i, c := range cands {
-		if i >= 8 {
-			lines = append(lines, "…")
-			break
-		}
-		lines = append(lines, "· "+c.t.Name+"（"+c.t.State+"，零速 "+fmtInt(c.idleSec/60)+" 分钟）")
-	}
-	fn("♻️ 停滞任务待回收 · "+strconv.Itoa(n)+" 个",
-		"以下任务长期零速、占用活动下载名额（当前为只告警模式，未暂停）：\n"+strings.Join(lines, "\n"))
 }
 
 func fmtInt(n int64) string {

@@ -71,9 +71,8 @@ func main() {
 	guard := archive.NewGuard(cfgMgr, qbCli, archStore, fm)
 	guard.SetNotifier(func(title, body string) { _ = notif.Notify(title, body) })
 	sch.SetGuard(guard)
-	// 停滞回收：长期零速任务告警或暂停，释放活动下载名额；默认只告警
+	// 停滞回收：长期零速任务告警或暂停，释放活动下载名额；默认只告警（只写日志与审计）
 	stallMgr := stalled.New(cfgMgr, qbCli)
-	stallMgr.SetNotifier(func(title, body string) { _ = notif.Notify(title, body) })
 	sch.SetStalled(stallMgr)
 	sch.Start()
 

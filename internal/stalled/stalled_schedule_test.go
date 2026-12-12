@@ -240,89 +240,16 @@ func TestPauseBatchRequests(t *testing.T) {
 	}
 }
 
-// 超限截断要发告警让人看见，且受冷却约束不每轮刷屏
-func TestOverCapNotify(t *testing.T) {
-	now := time.Now().Unix()
-	stalled, queued := schedTorrents(30, now)
-	list := append(append([]models.QBTorrent{}, stalled...), queued...)
-	m, calls := schedSetup(t, list, schedCfg(models.StalledModePause, 20))
-	seedObserved(m, stalled, now)
-
-	var mu sync.Mutex
-	var titles []string
-	m.SetNotifier(func(title, body string) {
-		mu.Lock()
-		titles = append(titles, title)
-		mu.Unlock()
-	})
-
-	m.ScanNow()
-	stop, _, _ := calls.snapshot()
-	if len(stop) != 1 || len(strings.Split(stop[0], "|")) != 20 {
-		t.Fatalf("本轮应处置 20 条，stop=%v", stop)
-	}
-	mu.Lock()
-	got := append([]string(nil), titles...)
-	mu.Unlock()
-	if len(got) != 1 || !strings.Contains(got[0], "超限") {
-		t.Fatalf("超限告警=%v want 恰好 1 条含「超限」", got)
-	}
-
-	// 处置过的任务时钟会被清空，重新喂一遍观测起点，让第二轮候选依旧超限，
-	// 这样「没有第二条告警」才真的是冷却压下来的，而不是候选不够多。
-	seedObserved(m, stalled, now)
-	m.ScanNow()
-	stop2, _, _ := calls.snapshot()
-	if len(stop2) != 2 || len(strings.Split(stop2[1], "|")) != 20 {
-		t.Fatalf("第二轮应仍截断处置 20 条，stop=%v", stop2)
-	}
-	mu.Lock()
-	after := len(titles)
-	mu.Unlock()
-	if after != 1 {
-		t.Errorf("冷却期内重复告警，titles=%d want 1", after)
-	}
-
-	// 冷却过期后同样超限 → 必须再告警一次，否则阈值配错就永远看不见了
-	seedObserved(m, stalled, now)
-	m.lastBurst = now - 7200
-	m.ScanNow()
-	mu.Lock()
-	expired := append([]string(nil), titles...)
-	mu.Unlock()
-	if len(expired) != 2 || !strings.Contains(expired[1], "超限") {
-		t.Errorf("冷却过期后未再告警，titles=%v", expired)
-	}
-}
-
-// 配置上限 20、只有 1 个 queuedDL 时，超限通知必须说清「上限 20、名额 1」，
+// 配置上限 20、只有 1 个 queuedDL 时，超限文案必须说清「上限 20、名额 1」，
 // 不能把闸门收紧后的名额误报成配置上限（用户会以为设置没保存）。
-func TestOverCapNotifyDistinguishesCapAndSlot(t *testing.T) {
-	now := time.Now().Unix()
-	stalled, queued := schedTorrents(14, now)
-	list := append(append([]models.QBTorrent{}, stalled...), queued[:1]...)
-	m, _ := schedSetup(t, list, schedCfg(models.StalledModeDemote, 20))
-	seedObserved(m, stalled, now)
-
-	var mu sync.Mutex
-	var body string
-	m.SetNotifier(func(_, msg string) {
-		mu.Lock()
-		body = msg
-		mu.Unlock()
-	})
-
-	m.ScanNow()
-
-	mu.Lock()
-	got := body
-	mu.Unlock()
+func TestOverCapSummaryDistinguishesCapAndSlot(t *testing.T) {
+	got := overCapSummary(14, 20, 1, 1, 1, 13)
 	for _, want := range []string{"配置单轮上限 20", "只有 1 个任务排队", "本轮名额收紧到 1 条", "已处置 1 条", "剩 13 条"} {
 		if !strings.Contains(got, want) {
-			t.Errorf("超限通知缺少 %q：%s", want, got)
+			t.Errorf("超限文案缺少 %q：%s", want, got)
 		}
 	}
 	if strings.Contains(got, "单轮上限 1") {
-		t.Errorf("超限通知仍把本轮名额误报为配置上限：%s", got)
+		t.Errorf("超限文案仍把本轮名额误报为配置上限：%s", got)
 	}
 }

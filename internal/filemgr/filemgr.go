@@ -330,10 +330,10 @@ func (m *Manager) scan() {
 	if m.cleanAbandoned > 0 {
 		n := m.cleanAbandoned
 		m.cleanAbandoned = 0
-		logger.Info.Printf("文件清理：本轮 %d 个任务的文件长期在磁盘上找不到，已按存储脱钩跳过", n)
-		m.notifyEvent("QBHive 文件清理放弃",
-			fmt.Sprintf("本轮有 %d 个任务的文件连续 %d 轮在磁盘上找不到实体，已按存储脱钩跳过。\n常见原因：种子未下完、文件被外部移动或删除、qB 内部路径与磁盘不一致。",
-				n, cleanUnresolvedMaxWaits))
+		// 只写日志：这类每轮都可能命中的汇总会刷屏，通知通道留给真正需要人介入的事件。
+		// 逐条原因见本轮 handleClean 里的 Warn。
+		logger.Info.Printf("文件清理：本轮 %d 个任务的文件长期在磁盘上找不到（连续 %d 轮），已按存储脱钩跳过；常见原因：种子未下完、文件被外部移动或删除、qB 内部路径与磁盘不一致",
+			n, cleanUnresolvedMaxWaits)
 	}
 }
 
@@ -946,7 +946,7 @@ func (m *Manager) handleClean(t models.QBTorrent) {
 			t.Name, unresolved, unresolvedWaits, cleanUnresolvedMaxWaits)
 	case unresolved > 0 && unresolvedWaits == cleanUnresolvedMaxWaits:
 		// 僵尸任务可能成百上千，逐条通知会把用户淹掉：这里只留可检索的日志，
-		// 通知在扫描结束时按「本轮放弃数」汇成一条（见 scan）
+		// 扫描结束时再按「本轮放弃数」汇总一行（见 scan）
 		logger.Warn.Printf("文件清理 [%s] %d 个文件连续 %d 轮在磁盘上找不到，按存储脱钩放弃",
 			t.Name, unresolved, unresolvedWaits)
 		m.cleanAbandoned++

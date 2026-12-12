@@ -2192,7 +2192,7 @@ async function renderSettings(root) {
               "一轮最多处置多少条，超过的本轮不动手。首次切到暂停建议先填 5 观察一轮。")}
             ${field("告警冷却",
               `<div class="controls"><input type="number" id="st-cool" class="w-xs" value="${st.notifyCooldownMinutes ?? 60}" min="0"><span class="unit">分钟</span></div>`,
-              "同一任务的告警冷却，避免只告警模式下每轮刷屏。只影响通知，不影响暂停档位。")}
+              "同一任务的告警冷却：冷却中的候选不再占单轮名额，避免只告警模式下最卡的一批每轮霸占名额。只影响只告警档的审计与配额，不影响暂停/下沉档位。")}
             ${field("回收标签",
               `<input type="text" id="st-tag" class="ctrl w-sm" value="${escapeHTML(st.tag || "")}" placeholder="零速回收" />`,
               "暂停档位下给任务追加这个标签（保留原有标签），方便事后在 qB 里筛选恢复。留空则不打标。")}
