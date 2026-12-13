@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -1119,6 +1120,13 @@ func (s *Server) addTorrent(c *gin.Context) {
 		}
 	}
 	if err := s.qbClient.AddTorrentURL(strings.TrimSpace(body.URLs), body.SavePath, body.Category, body.Tags, body.Stopped); err != nil {
+		// 重复添加（qB 409）按幂等成功处理：同一个磁链点多次不该报错，
+		// 磁链接管器也靠这个判定避免把已存在的链接回退给 qB 并拉活它的窗口。
+		if errors.Is(err, qb.ErrTorrentExists) {
+			logger.Info.Printf("添加任务：链接已存在，qBittorrent 未重复添加")
+			c.JSON(200, models.APIResponse{Success: true, Message: "任务已存在，未重复添加"})
+			return
+		}
 		c.JSON(500, models.APIResponse{Success: false, Message: err.Error()})
 		return
 	}

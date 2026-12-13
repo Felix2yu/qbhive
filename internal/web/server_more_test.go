@@ -46,13 +46,14 @@ const defaultTorrentsJSON = `[{"hash":"aaa","name":"Movie.mkv","state":"download
 type mockQB struct {
 	srv *httptest.Server
 
-	mu          sync.Mutex
-	torrentsReq []url.Values  // /api/v2/torrents/info 收到的 query
-	torrentsHdr []http.Header // 同上，收到的请求头（断言 Authorization / Cookie）
-	limitReq    []url.Values  // /api/v2/torrents/setUploadLimit 收到的 form
-	loginReq    []url.Values  // /api/v2/auth/login 收到的 form
-	actionReq   []string      // 任务操作类端点（stop/start/recheck/delete/setCategory/addTags/removeTags）收到的请求
-	actionStatus int          // 非 0 → 任务操作类端点统一返回该状态码
+	mu           sync.Mutex
+	torrentsReq  []url.Values  // /api/v2/torrents/info 收到的 query
+	torrentsHdr  []http.Header // 同上，收到的请求头（断言 Authorization / Cookie）
+	limitReq     []url.Values  // /api/v2/torrents/setUploadLimit 收到的 form
+	loginReq     []url.Values  // /api/v2/auth/login 收到的 form
+	actionReq    []string      // 任务操作类端点（stop/start/recheck/delete/setCategory/addTags/removeTags）收到的请求
+	actionStatus int           // 非 0 → 任务操作类端点统一返回该状态码
+	addStatus    int           // 非 0 → /torrents/add 返回该状态码（409 用于测重复添加）
 
 	// 可控行为
 	torrentsBody   string
@@ -112,6 +113,13 @@ func (m *mockQB) handle(w http.ResponseWriter, r *http.Request) {
 		m.actionReq = append(m.actionReq, r.URL.Path+"?"+r.Form.Encode())
 		if m.actionStatus != 0 {
 			w.WriteHeader(m.actionStatus)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	case "/api/v2/torrents/add":
+		m.actionReq = append(m.actionReq, r.URL.Path+"?"+r.Form.Encode())
+		if m.addStatus != 0 {
+			w.WriteHeader(m.addStatus)
 			return
 		}
 		w.WriteHeader(http.StatusOK)
@@ -2016,5 +2024,34 @@ func TestTorrentCacheServedPages(t *testing.T) {
 	}
 	if infoCalls != 0 {
 		t.Errorf("快照就绪后不应再请求 torrents/info，实际 %d 次", infoCalls)
+	}
+}
+
+// 重复添加同一个磁链：qB 返回 409，接口必须回 200 并说明「已存在」。
+// 磁链接管器据此判定提交成功，不会退化成回退 + 拉活 qBittorrent 窗口。
+func TestAddTorrent_DuplicateIsIdempotent(t *testing.T) {
+	mock := newMockQB(t)
+	mock.addStatus = http.StatusConflict
+	s := setupTestServer(t, mock.URL(), "")
+
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	r.POST("/api/torrents/add", s.addTorrent)
+
+	body := `{"urls":"magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"}`
+	w := httptest.NewRecorder()
+	req, _ := http.NewRequest("POST", "/api/torrents/add", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("重复添加应回 200，got %d body=%s", w.Code, w.Body.String())
+	}
+	var resp models.APIResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("解析响应失败：%v body=%s", err, w.Body.String())
+	}
+	if !resp.Success || !strings.Contains(resp.Message, "已存在") {
+		t.Errorf("应提示已存在，got success=%v message=%q", resp.Success, resp.Message)
 	}
 }

@@ -614,6 +614,18 @@ func TestClient_AddTorrentURL_FormFields(t *testing.T) {
 	}
 }
 
+// qB 对已存在的任务返回 409：必须映射成 ErrTorrentExists（幂等），
+// 不能当普通失败抛出——否则重复点击同一磁链会被判为故障（磁链接管器还会据此回退并拉活 qB 窗口）
+func TestClient_AddTorrentURL_ConflictIsIdempotent(t *testing.T) {
+	_, cli := newQBMock(t, nil, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusConflict)
+	})
+	err := cli.AddTorrentURL("magnet:?xt=urn:btih:abc", "", "", "", false)
+	if !errors.Is(err, ErrTorrentExists) {
+		t.Fatalf("409 应返回 ErrTorrentExists，got %v", err)
+	}
+}
+
 // ============ applyLatestUploadLimit ============
 
 // API key 模式：请求应带 X-Webapi-Key 头（qB 只认这个，401 也不触发 cookie 重登）

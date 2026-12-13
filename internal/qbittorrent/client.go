@@ -3,6 +3,7 @@ package qbittorrent
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -15,6 +16,11 @@ import (
 	"github.com/Felix2yu/qbhive/internal/logger"
 	"github.com/Felix2yu/qbhive/internal/models"
 )
+
+// ErrTorrentExists 表示 qBittorrent 已有同 info hash 的任务（qB 返回 HTTP 409 Conflict）。
+// 对调用方而言这不算失败：重复添加是幂等语义，上层应按「已存在」处理，
+// 否则用户重复点击同一个磁链会被当成错误（磁链接管器还会据此回退并拉活 qB 窗口）。
+var ErrTorrentExists = errors.New("任务已存在")
 
 type Client struct {
 	baseURL string
@@ -815,6 +821,9 @@ func (c *Client) AddTorrentURL(urls, savePath, category, tags string, stopped bo
 		return err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusConflict {
+		return ErrTorrentExists
+	}
 	if resp.StatusCode != http.StatusOK {
 		b, _ := io.ReadAll(resp.Body)
 		return fmt.Errorf("添加链接失败 status=%d body=%s", resp.StatusCode, string(b))

@@ -259,6 +259,24 @@ qB 任务还会带一个实时状态标签（下载 / 做种 / 已完成 / 缺�
 - 接口 `GET /api/logs?since=&limit=`，与其它接口共用 `QBHIVE_TOKEN` 鉴权（未登录 401）。
   日志正文里可能出现订阅地址、通知渠道串，**不要把监听地址暴露到局域网**
 
+### 磁链默认客户端（macOS）
+
+点磁链默认会拉活 qBittorrent 并把窗口拽到前台。把 `magnet:` 的默认处理器换成一个极小的包装 App，
+磁链就变成后台投递：App 收到链接后直接 `POST /api/torrents/add` 交给 qbhive，再由 qbhive 转投 qB。
+
+- 脚本：`scripts/magnet-handler/install.sh`（加 `--dry-run` 只构建不改系统默认）、
+  `uninstall.sh`（默认处理器交回 qBittorrent 并删除 App）
+- App 装在 `~/Applications/QBHiveMagnet.app`（bundle id `com.felix2yu.qbhive.magnet`），
+  `LSUIElement` + accessory 激活策略：无 Dock 图标、不抢焦点、处理完立即退出
+- 运行时读 `server.listen` 推 API 地址（空 / `0.0.0.0` 走回环，绑具体 IP 时直接用该 IP），
+  失败重试 3 次；仍失败则弹系统通知并把磁链交回 qBittorrent（`open -b`，
+  `QBHIVE_MAGNET_FALLBACK=` 置空则只提示不下载）
+- 同一个磁链重复点击按幂等处理：qB 返回 409 时 `POST /api/torrents/add` 也回 200
+  「任务已存在」，不会被误判成失败而回退拉活 qB 窗口
+- 转发日志：`~/Library/Application Support/qbhive/magnet.log`
+- 依赖 Xcode Command Line Tools（`swiftc`）；App 必须落在 LaunchServices 索引的目录
+  （`~/Applications`、`/Applications`），放 `/tmp` 会导致系统报「无法打开该 URL」
+
 ### 其它
 - 亮色 / 暗色 / 跟随系统 三主题
 - 可选 Token 登录鉴权（设置 `QBHIVE_TOKEN` 环境变量即启用）
