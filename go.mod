@@ -51,3 +51,5 @@ require (
 	mellium.im/xmlstream v0.15.4 // indirect
 	mellium.im/xmpp v0.23.0 // indirect
 )
+
+replace github.com/unraid/apprise-go => github.com/Felix2yu/apprise v0.1.0
