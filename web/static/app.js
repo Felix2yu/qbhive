@@ -43,48 +43,84 @@ function toast(msg, type = "ok") {
 }
 
 // ---------- 弹窗：全站统一用这一套，取代原生 prompt / confirm ----------
-function openModal(html) {
+function openModal(html, options = {}) {
+  const {
+    role = "dialog",
+    labelId = null,
+    describedById = null,
+    lockScroll = false,
+  } = options;
   const prevFocus = document.activeElement;
+  const previousOverflow = document.body.style.overflow;
   const mask = document.createElement("div");
   mask.className = "modal-mask";
-  mask.innerHTML = `<div class="modal" role="dialog" aria-modal="true">${html}</div>`;
+  const modal = document.createElement("div");
+  modal.className = "modal";
+  modal.setAttribute("role", role);
+  modal.setAttribute("aria-modal", "true");
+  if (labelId) modal.setAttribute("aria-labelledby", labelId);
+  if (describedById) modal.setAttribute("aria-describedby", describedById);
+  modal.innerHTML = html;
+  mask.appendChild(modal);
   document.body.appendChild(mask);
+  if (lockScroll) document.body.style.overflow = "hidden";
   const focusables = () => $$("button, input, textarea, select, a[href]", mask)
     .filter(el => !el.disabled && el.offsetParent !== null);
   const onKey = (e) => {
-    if (e.key === "Escape") { done(false); return; }
+    if (e.key === "Escape") { e.preventDefault(); done(false); return; }
     if (e.key !== "Tab") return;
     const list = focusables();
     if (!list.length) return;
     const first = list[0], last = list[list.length - 1];
-    if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+    if (e.shiftKey && (document.activeElement === first || !modal.contains(document.activeElement))) {
+      e.preventDefault(); last.focus();
+    }
     else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
   };
   function done(v) {
     document.removeEventListener("keydown", onKey);
     mask.remove();
-    if (prevFocus && prevFocus.focus) prevFocus.focus();
+    if (lockScroll) document.body.style.overflow = previousOverflow;
+    if (prevFocus && prevFocus !== document.body && prevFocus.isConnected && prevFocus.focus) {
+      queueMicrotask(() => prevFocus.focus());
+    }
     resolve(v);
   }
   let resolve;
   const result = new Promise(r => resolve = r);
-  document.addEventListener("keydown", onKey);
-  mask.addEventListener("mousedown", (e) => { if (e.target === mask) done(false); });
-  return { mask, done, result };
+  document.addEventListener("keydown", onKey, true);
+  mask.addEventListener("mousedown", (e) => {
+    if (e.target !== mask) return;
+    // 阻止遮罩在关闭瞬间抢走焦点，保证 opener 焦点归还稳定。
+    e.preventDefault();
+    done(false);
+  });
+  return { mask, modal, done, result };
 }
 
-// confirmDialog：破坏性操作确认（默认焦点留在「取消」，避免回车误触）
-function confirmDialog(title, message, { danger = true, okText = "确认" } = {}) {
+// confirmDialog：危险操作焦点留在「取消」；普通确认把初始焦点交给主按钮。
+function confirmDialog(title, message, {
+  danger = true,
+  okText = "确认",
+  cancelText = "取消",
+} = {}) {
   const { mask, done, result } = openModal(`
-    <h3>${escapeHTML(title)}</h3>
-    <p>${escapeHTML(message).replace(/\n/g, "<br>")}</p>
+    <h3 id="qbhive-confirm-title">${escapeHTML(title)}</h3>
+    <p id="qbhive-confirm-message">${escapeHTML(message).replace(/\n/g, "<br>")}</p>
     <div class="modal-actions">
-      <button class="btn" data-no>取消</button>
-      <button class="btn ${danger ? "btn--danger" : "btn--primary"}" data-yes>${escapeHTML(okText)}</button>
-    </div>`);
-  mask.querySelector("[data-yes]").onclick = () => done(true);
-  mask.querySelector("[data-no]").onclick = () => done(false);
-  setTimeout(() => mask.querySelector("[data-no]").focus(), 0);
+      <button type="button" class="btn" data-confirm-cancel>${escapeHTML(cancelText)}</button>
+      <button type="button" class="btn ${danger ? "btn--danger" : "btn--primary"}" data-confirm-ok>${escapeHTML(okText)}</button>
+    </div>`, {
+    role: "alertdialog",
+    labelId: "qbhive-confirm-title",
+    describedById: "qbhive-confirm-message",
+    lockScroll: true,
+  });
+  mask.querySelector("[data-confirm-ok]").onclick = () => done(true);
+  mask.querySelector("[data-confirm-cancel]").onclick = () => done(false);
+  setTimeout(() => {
+    mask.querySelector(danger ? "[data-confirm-cancel]" : "[data-confirm-ok]").focus();
+  }, 0);
   return result;
 }
 
@@ -2464,10 +2500,18 @@ async function renderSettings(root) {
       return;
     }
     // 暂停/下沉都会改变 qB 队列状态（虽可恢复），执行前必须二次确认
-    if (st.mode === "pause" && !confirm("当前档位为「告警并暂停」，本轮将暂停命中的长期零速任务（不删文件）。确认执行？")) {
+    if (st.mode === "pause" && !(await confirmDialog(
+      "执行停滞回收：暂停任务",
+      "当前档位为「告警并暂停」，本轮将暂停命中的长期零速任务（不删文件）。确认执行？",
+      { danger: true, okText: "暂停" },
+    ))) {
       return;
     }
-    if (st.mode === "demote" && !confirm("当前档位为「告警并下沉队尾」，本轮将把命中的长期零速任务移到队列底部，让排队任务上位（任务不暂停、不删文件）。确认执行？")) {
+    if (st.mode === "demote" && !(await confirmDialog(
+      "执行停滞回收：下沉队尾",
+      "当前档位为「告警并下沉队尾」，本轮将把命中的长期零速任务移到队列底部，让排队任务上位（任务不暂停、不删文件）。确认执行？",
+      { danger: true, okText: "下沉" },
+    ))) {
       return;
     }
     const r = await api("POST", "/stalled/scan", {});
