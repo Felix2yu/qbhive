@@ -25,6 +25,10 @@ const systemRefreshInterval = 60 * time.Second
 // detectSystemProxyFn 是平台探测入口的变量别名，单测据此注入桩函数。
 var detectSystemProxyFn = detectSystemProxy
 
+// envProxyFn 是系统代理为空时回退环境变量的入口，单测注入桩以隔离宿主
+// 导出的 HTTP(S)_PROXY（例如开发机上正在运行的本地代理）。
+var envProxyFn = http.ProxyFromEnvironment
+
 // systemCache 缓存系统代理解析结果（connect=HTTP(S) CONNECT 代理，socks=SOCKS5 代理）。
 type systemCache struct {
 	mu      sync.Mutex
@@ -88,7 +92,7 @@ func resolve(cfg *config.Manager, sc *systemCache, req *http.Request) (*url.URL,
 		if u := systemURL(sc); u != "" {
 			return parseProxy(u)
 		}
-		return http.ProxyFromEnvironment(req)
+		return envProxyFn(req)
 	}
 }
 

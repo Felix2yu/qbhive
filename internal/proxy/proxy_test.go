@@ -118,6 +118,11 @@ func TestResolve(t *testing.T) {
 				d = func() (string, string) { return "", "" }
 			}
 			defer swapDetect(t, d)()
+			// 隔离宿主导出的 HTTP(S)_PROXY：本用例假定「无 env」，
+			// 不能让开发机上的代理环境变量影响结果。
+			prevEnv := envProxyFn
+			envProxyFn = func(*http.Request) (*url.URL, error) { return nil, nil }
+			defer func() { envProxyFn = prevEnv }()
 			cfg := newCfg(t, c.proxy)
 			sc := &systemCache{}
 			got, err := resolve(cfg, sc, reqURL(t, c.target))

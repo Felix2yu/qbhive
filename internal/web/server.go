@@ -172,9 +172,9 @@ func (s *Server) authMiddleware() gin.HandlerFunc {
 			c.Next()
 			return
 		}
-		// /api/ping /api/login /api/logout /api/auth/status 放行
+		// /healthz /api/ping /api/login /api/logout /api/auth/status 放行
 		p := c.Request.URL.Path
-		if p == "/api/ping" || p == "/api/login" || p == "/api/logout" || p == "/api/auth/status" {
+		if p == "/healthz" || p == "/api/ping" || p == "/api/login" || p == "/api/logout" || p == "/api/auth/status" {
 			c.Next()
 			return
 		}
@@ -213,6 +213,11 @@ func (s *Server) Start(webRoot string) error {
 		c.Next()
 	})
 	r.Use(s.authMiddleware())
+
+	// /healthz 是跨仓库统一探活入口（见 .github/docs/api-contract.md）；/api/ping 保留为别名。
+	r.GET("/healthz", func(c *gin.Context) {
+		c.JSON(http.StatusOK, gin.H{"status": "ok"})
+	})
 
 	api := r.Group("/api")
 	{
