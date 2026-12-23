@@ -444,11 +444,14 @@ func TestAuthMiddleware_PublicAssets(t *testing.T) {
 		"app.js":                "console.log('qbhive')",
 		"icon.svg":              "<svg/>",
 		"favicon.ico":           "ico",
+		"favicon.svg":           "<svg/>",
 		"apple-touch-icon.png":  "png",
 		"icon-192.png":          "png",
 		"icon-512.png":          "png",
+		"icon-maskable-192.png": "png",
 		"icon-maskable-512.png": "png",
 		"manifest.json":         "{}",
+		"sw.js":                 "// sw",
 	}
 	for name, content := range files {
 		if err := os.WriteFile(filepath.Join(webRoot, name), []byte(content), 0o644); err != nil {
@@ -467,15 +470,16 @@ func TestAuthMiddleware_PublicAssets(t *testing.T) {
 
 	// 白名单：不带任何凭据也必须 200
 	for _, p := range []string{
-		"/favicon.ico", "/icon.svg", "/apple-touch-icon.png",
-		"/icon-192.png", "/icon-512.png", "/icon-maskable-512.png", "/manifest.json",
+		"/favicon.ico", "/favicon.svg", "/icon.svg", "/apple-touch-icon.png",
+		"/icon-192.png", "/icon-512.png", "/icon-maskable-192.png",
+		"/icon-maskable-512.png", "/manifest.json",
 	} {
 		if code, _, _ := httpGet(t, "http://"+addr+p); code != 200 {
 			t.Errorf("%s 属公开图标资源，无 token 应 200，got %d", p, code)
 		}
 	}
 	// 非白名单：页面与前端资源仍要求 token
-	for _, p := range []string{"/", "/style.css", "/app.js"} {
+	for _, p := range []string{"/", "/style.css", "/app.js", "/sw.js"} {
 		if code, _, _ := httpGet(t, "http://"+addr+p); code != 401 {
 			t.Errorf("%s 不在白名单，无 token 应 401，got %d", p, code)
 		}

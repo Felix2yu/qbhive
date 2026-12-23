@@ -176,12 +176,15 @@ def main() -> None:
         maskable = tmpdir / "maskable@1024.png"
         render(tile_svg(MASKABLE_MARK_SCALE), 1024, maskable, chrome)
 
-        # 矢量母版：现代浏览器优先取它，任意缩放都清晰
-        (STATIC / "icon.svg").write_text(mark_svg(), encoding="utf-8")
+        # 矢量母版：现代浏览器优先取它（tab 图标用同版更小的 favicon.svg），任意缩放都清晰
+        mark = mark_svg()
+        (STATIC / "icon.svg").write_text(mark, encoding="utf-8")
+        (STATIC / "favicon.svg").write_text(mark, encoding="utf-8")
 
-        # iOS/PWA 桌面图标要求不透明，统一用深色底板版本
+        # iOS/PWA 桌面图标要求不透明，统一用深色底板版本；maskable 主体缩到安全圆内
         pngs = [(tile, 180, "apple-touch-icon.png"), (tile, 192, "icon-192.png"),
-                (tile, 512, "icon-512.png"), (maskable, 512, "icon-maskable-512.png")]
+                (tile, 512, "icon-512.png"), (maskable, 192, "icon-maskable-192.png"),
+                (maskable, 512, "icon-maskable-512.png")]
         for src, size, name in pngs:
             resize(src, size, STATIC / name)
 
@@ -194,8 +197,9 @@ def main() -> None:
         subprocess.run(["magick", *ico_parts, str(STATIC / "favicon.ico")], check=True)
 
     print("已生成：")
-    for name in ("icon.svg", "favicon.ico", "apple-touch-icon.png", "icon-192.png",
-                 "icon-512.png", "icon-maskable-512.png"):
+    for name in ("icon.svg", "favicon.svg", "favicon.ico", "apple-touch-icon.png",
+                 "icon-192.png", "icon-512.png", "icon-maskable-192.png",
+                 "icon-maskable-512.png"):
         path = STATIC / name
         print(f"  {path.relative_to(ROOT)}  {path.stat().st_size:>7d} B")
 

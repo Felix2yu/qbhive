@@ -156,10 +156,12 @@ func New(cfg *config.Manager, qbClient *qb.Client, lim *limiter.Limiter, rssEngi
 // 页面、样式、脚本一律不放行（否则整个前端就绕过了鉴权）。
 var publicAssets = map[string]bool{
 	"/favicon.ico":           true,
+	"/favicon.svg":           true,
 	"/icon.svg":              true,
 	"/apple-touch-icon.png":  true,
 	"/icon-192.png":          true,
 	"/icon-512.png":          true,
+	"/icon-maskable-192.png": true,
 	"/icon-maskable-512.png": true,
 	"/manifest.json":         true,
 }
@@ -281,6 +283,9 @@ func (s *Server) Start(webRoot string) error {
 	}
 
 	if webRoot != "" {
+		// /sw.js 注入静态内容指纹（构建期占位符替换的等价实现）；manifest 需显式 MIME。
+		r.GET("/sw.js", handleServiceWorker(webRoot))
+		r.GET("/manifest.json", handleManifest(webRoot))
 		r.Use(static.Serve("/", static.LocalFile(webRoot, true)))
 	}
 

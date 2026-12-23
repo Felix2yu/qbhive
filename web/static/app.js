@@ -224,13 +224,35 @@ function bindPageNav(onChange) {
 }
 
 
+const API_TIMEOUT_MS = 8000;
+
+// 接口请求统一超时：断网时 fetch 立即报错，弱网/后端挂起时 8s 后中止，避免页面停在「加载中…」
+function apiFetch(url, opts = {}) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), API_TIMEOUT_MS);
+  return fetch(url, { ...opts, signal: controller.signal }).finally(() => clearTimeout(timer));
+}
+
+function apiNetworkFailure() {
+  return {
+    success: false,
+    offline: !navigator.onLine,
+    message: navigator.onLine ? "请求超时或服务不可用，请稍后重试" : "当前处于离线状态，无法加载数据",
+  };
+}
+
 async function api(method, path, body) {
   const opts = { method, headers: {}, credentials: "include" };
   if (body !== undefined) {
     opts.headers["Content-Type"] = "application/json";
     opts.body = JSON.stringify(body);
   }
-  let resp = await fetch(API + path, opts);
+  let resp;
+  try {
+    resp = await apiFetch(API + path, opts);
+  } catch {
+    return apiNetworkFailure();
+  }
   if (resp.status === 401) {
     // 需要登录
     const ok = await showLoginOverlay();
@@ -239,7 +261,11 @@ async function api(method, path, body) {
       return { success: false, message: "unauthorized" };
     }
     // 登录成功后重试
-    resp = await fetch(API + path, opts);
+    try {
+      resp = await apiFetch(API + path, opts);
+    } catch {
+      return apiNetworkFailure();
+    }
   }
   // 响应可能不是 JSON（如后端 panic 时 gin 返回 500 空 body、反代返回 HTML 错误页），
   // 解析失败必须返回可展示的错误，不能抛异常让页面永远停在"加载中…"
@@ -273,13 +299,17 @@ function showLoginOverlay() {
     const submit = async () => {
       const token = input.value.trim();
       if (!token) return;
-      const r = await fetch(API + "/login", {
-        method: "POST",
-        credentials: "include",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ token }),
-      });
-      done(r.ok);
+      try {
+        const r = await apiFetch(API + "/login", {
+          method: "POST",
+          credentials: "include",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ token }),
+        });
+        done(r.ok);
+      } catch {
+        toast(navigator.onLine ? "登录请求超时，请重试" : "当前离线，无法登录", "err");
+      }
     };
     mask.querySelector("[data-ok]").onclick = submit;
     mask.querySelector("[data-no]").onclick = () => done(false);
@@ -715,6 +745,20 @@ async function refreshDashboard(root) {
     api("GET", "/torrents/stats"),
     api("GET", "/torrents?filter=active&limit=10&sort=added_on&reverse=true"),
   ]);
+  if (!t.success || !top10.success) {
+    const msg = t.message || top10.message || "加载失败";
+    if (statsEl) {
+      statsEl.innerHTML = `<div style="grid-column:1/-1">${UI.notice(`加载失败：${escapeHTML(msg)}`, "danger")}</div>`;
+      statsEl.classList.remove("is-refreshing");
+    }
+    if (speedEl) {
+      speedEl.innerHTML = "";
+      speedEl.classList.remove("is-refreshing");
+    }
+    const slot = root.querySelector("#dash-latest");
+    if (slot) slot.innerHTML = UI.notice(`加载失败：${escapeHTML(msg)}`, "danger");
+    return;
+  }
   const s = t.data || {};
   const dlSpeed = s.dlSpeed || 0, upSpeed = s.upSpeed || 0;
   const dlLimit = s.dlSpeedLimit || 0, upLimit = s.upSpeedLimit || 0;
@@ -1157,9 +1201,9 @@ async function renderRSS(root, rss) {
   `;
 
   $("#rss-force").onclick = async () => {
-    await api("POST", "/rss/force");
-    toast("已触发 RSS 拉取");
-    refreshRSSStatus(true); // true = 立即拉一次，显示 fetching
+    const res = await api("POST", "/rss/force");
+    toast(res.success ? (res.message || "已触发 RSS 拉取") : (res.message || "触发失败"), res.success ? "ok" : "err");
+    if (res.success) refreshRSSStatus(true); // true = 立即拉一次，显示 fetching
   };
   $("#rss-save").onclick = () => saveRSS(rss);
   $("#rss-add").onclick = () => {
@@ -1429,7 +1473,12 @@ function collectRSS(rss) {
 
 async function saveRSS(rss) {
   collectRSS(rss);
-  const cfg = (await api("GET", "/config")).data;
+  const cr = await api("GET", "/config");
+  if (!cr.success || !cr.data) {
+    toast(cr.message || "载入配置失败", "err");
+    return;
+  }
+  const cfg = cr.data;
   cfg.rss = rss;
   const vmsg = validateConfigJS(cfg);
   if (vmsg) { toast("❌ " + vmsg, "err"); return; }
@@ -1848,7 +1897,15 @@ function onAIDel() {
 }
 
 async function renderSettings(root) {
-  const cfg = (await api("GET", "/config")).data;
+  const cr = await api("GET", "/config");
+  if (!cr.success || !cr.data) {
+    root.innerHTML = `
+      ${UI.page({ eyebrow: "Preferences", title: "设置" })}
+      ${UI.panel({ body: notice(`载入配置失败：${escapeHTML(cr.message || "未知错误")}`, "danger") })}
+    `;
+    return;
+  }
+  const cfg = cr.data;
   _settingsCfg = cfg;
 
   const sQbUrl    = escapeHTML(cfg.qbittorrent.url || "");
@@ -2548,8 +2605,8 @@ async function renderSettings(root) {
     toast(res.success ? "设置已保存" : (res.message || "保存失败"), res.success ? "ok" : "err");
     // 保存成功后重新 GET 一次，让密码/API key 回到掩码状态
     if (res.success) {
-      const fresh = (await api("GET", "/config")).data;
-      _settingsCfg = fresh;
+      const fresh = await api("GET", "/config");
+      if (fresh.success && fresh.data) _settingsCfg = fresh.data;
     }
   };
 
@@ -3227,17 +3284,23 @@ function setConnState(tone, text, pillText) {
 }
 
 async function updateStatus() {
+  if (!navigator.onLine) {
+    setConnState("bad", "离线", "离线");
+    return;
+  }
   try {
     const r = await api("GET", "/torrents/stats");
     if (r.success) {
       const s = r.data || {};
       const active = s.activeCount || 0;
       setConnState("ok", `已连接 · 活跃 ${active}`, `活跃 ${active}`);
+    } else if (r.offline) {
+      setConnState("bad", "离线", "离线");
     } else {
       setConnState("bad", "未连接", "未连接");
     }
   } catch {
-    setConnState("bad", "服务异常", "服务异常");
+    setConnState("bad", navigator.onLine ? "服务异常" : "离线", navigator.onLine ? "服务异常" : "离线");
   }
 }
 
@@ -3249,9 +3312,17 @@ if (location.hash !== "#/" + _initView) history.replaceState(null, "", "#/" + _i
 switchView(_initView);
 updateStatus();
 setInterval(updateStatus, 30000);
+// 断网/恢复时立刻更新连接状态；恢复联网后刷新当前页（离线期间后台轮询跳过）
+window.addEventListener("offline", () => setConnState("bad", "离线", "离线"));
+window.addEventListener("online", () => {
+  updateStatus();
+  if (currentView === "dashboard" || currentView === "torrents") {
+    switchView(currentView, true).catch(() => {});
+  }
+});
 // 概览/任务页自动刷新（防抖；间隔 8s；后台刷新不清空页面）
 setInterval(async () => {
-  if (_refreshRunning) return;
+  if (_refreshRunning || !navigator.onLine) return;
   if (currentView === "dashboard" || currentView === "torrents") {
     _refreshRunning = true;
     try { await switchView(currentView, true); } finally { _refreshRunning = false; }

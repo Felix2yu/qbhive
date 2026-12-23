@@ -5,13 +5,19 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="color-scheme" content="dark light" />
   <title>QBHive — qBittorrent 辅助助手</title>
+  <meta name="theme-color" content="#0a0c0f" />
+  <link rel="manifest" href="/manifest.json" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <meta name="apple-mobile-web-app-title" content="QBHive" />
+  <meta name="format-detection" content="telephone=no,email=no,address=no" />
   <!-- 图标：SVG 优先（任意缩放清晰），ico 兜底老浏览器，png 供 iOS / PWA 桌面使用。
        位图由 scripts/gen-icons.py 从矢量母版生成，勿手改。 -->
-  <link rel="icon" href="/favicon.ico" sizes="any" />
-  <link rel="icon" href="/icon.svg" type="image/svg+xml" />
-  <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
-  <link rel="manifest" href="/manifest.json" />
-  <meta name="theme-color" content="#0a0c0f" />
+  <link rel="icon" href="/favicon.ico" sizes="16x16 32x32 48x48" />
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+  <link rel="icon" href="/icon-192.png" type="image/png" sizes="192x192" />
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png" sizes="180x180" />
   <link rel="stylesheet" href="/style.css?v=20261120" />
 </head>
 <body>
@@ -54,5 +60,13 @@
   <noscript><div class="noscript">QBHive 需要启用 JavaScript 才能运行。</div></noscript>
   <script src="/ui.js"></script>
   <script src="/app.js?v=20261120"></script>
+  <script>
+    // 只负责注册壳缓存 SW：接口数据不缓存（离线仅显示应用壳与离线提示）。
+    if ("serviceWorker" in navigator) {
+      window.addEventListener("load", function () {
+        navigator.serviceWorker.register("/sw.js").catch(function () {});
+      });
+    }
+  </script>
 </body>
 </html>
