@@ -292,6 +292,8 @@ func TestRemover_SeedingGates(t *testing.T) {
 		tor := healthyTorrent("a")
 		c.tor(&tor)
 		e := newRemoveEnv(t, ac, tor)
+		// 门槛判断精确到秒；固定时钟，避免 now 取值后跨过秒边界把「差一秒」算成达标。
+		e.r.nowFn = func() int64 { return now }
 		e.r.scan()
 		rec, ok := e.store.Get("a")
 		if c.remove {

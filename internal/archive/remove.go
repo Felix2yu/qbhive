@@ -43,6 +43,9 @@ type Remover struct {
 
 	torrentCache *qb.TorrentCache
 
+	// nowFn 仅测试注入固定时钟；为 nil 时使用系统时间。
+	nowFn func() int64
+
 	stop       chan struct{}
 	tickerStop chan struct{}
 
@@ -66,6 +69,13 @@ func NewRemover(cfg *config.Manager, client *qb.Client, store *Store, files File
 
 // SetTorrentCache 注入共享任务快照（装配层在 Start 之前调用一次）
 func (r *Remover) SetTorrentCache(c *qb.TorrentCache) { r.torrentCache = c }
+
+func (r *Remover) nowUnix() int64 {
+	if r.nowFn != nil {
+		return r.nowFn()
+	}
+	return time.Now().Unix()
+}
 
 // SetNotifier 注入通知通道，nil 时静默跳过
 func (r *Remover) SetNotifier(fn func(title, body string)) {
@@ -173,7 +183,7 @@ func (r *Remover) scan() {
 	dryRun := ac.DryRun == nil || *ac.DryRun
 	exempt := ac.ExemptLostFiles == nil || *ac.ExemptLostFiles
 	quiet := time.Duration(ac.QuietMinutes) * time.Minute
-	now := time.Now().Unix()
+	now := r.nowUnix()
 
 	var batch []string
 	var recorded int
@@ -226,7 +236,7 @@ func (r *Remover) remove(batch []string) {
 		logger.Warn.Printf("归档移除移除 %d 条任务失败（文件未动，下轮重试）：%v", len(batch), err)
 		return
 	}
-	ts := time.Now().Unix()
+	ts := r.nowUnix()
 	for _, h := range batch {
 		if err := r.store.MarkRemoved(h, ts); err != nil {
 			logger.Warn.Printf("归档移除回填时刻失败 %s：%v", h, err)
@@ -270,7 +280,7 @@ func (r *Remover) ManualRemove(hashes []string) (int, error) {
 	if err := r.client.DeleteTorrents(batch, false); err != nil {
 		return 0, err
 	}
-	ts := time.Now().Unix()
+	ts := r.nowUnix()
 	for _, h := range batch {
 		if err := r.store.MarkRemoved(h, ts); err != nil {
 			logger.Warn.Printf("归档手动移除回填时刻失败 %s：%v", h, err)
