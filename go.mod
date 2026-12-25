@@ -3,7 +3,7 @@ module github.com/Felix2yu/qbhive
 go 1.27.1
 
 require (
-	github.com/gin-contrib/static v1.1.10
+	github.com/gin-contrib/static v1.1.11
 	github.com/gin-gonic/gin v1.12.0
 	github.com/unraid/apprise-go v0.4.1
 )
@@ -38,9 +38,9 @@ require (
 	github.com/ugorji/go/codec v1.3.2 // indirect
 	go.mongodb.org/mongo-driver/v2 v2.9.1 // indirect
 	golang.org/x/arch v0.31.0 // indirect
-	golang.org/x/crypto v0.59.0 // indirect
+	golang.org/x/crypto v0.60.0 // indirect
 	golang.org/x/mod v0.42.0 // indirect
-	golang.org/x/net v0.63.0 // indirect
+	golang.org/x/net v0.64.0 // indirect
 	golang.org/x/sync v0.25.0 // indirect
 	golang.org/x/sys v0.50.0 // indirect
 	golang.org/x/text v0.44.0 // indirect
