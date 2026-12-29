@@ -23,6 +23,7 @@ import (
 	"github.com/Felix2yu/qbhive/internal/filemgr"
 	"github.com/Felix2yu/qbhive/internal/limiter"
 	"github.com/Felix2yu/qbhive/internal/logger"
+	qbhivemcp "github.com/Felix2yu/qbhive/internal/mcp"
 	"github.com/Felix2yu/qbhive/internal/models"
 	"github.com/Felix2yu/qbhive/internal/notifier"
 	qb "github.com/Felix2yu/qbhive/internal/qbittorrent"
@@ -215,6 +216,18 @@ func (s *Server) Start(webRoot string) error {
 		c.Next()
 	})
 	r.Use(s.authMiddleware())
+
+	// MCP（Streamable HTTP，无状态 JSON 响应）；鉴权沿用上面的 authMiddleware
+	r.Any("/mcp", gin.WrapH(qbhivemcp.HTTPHandler(&qbhivemcp.Deps{
+		Config:       s.cfg,
+		QB:           s.qbClient,
+		TorrentCache: s.torrentCache,
+		RSS:          s.rssEngine,
+		FileMgr:      s.fileMgr,
+		Archive:      s.archiveStore,
+		EnableWrites: qbhivemcp.WriteEnabled(),
+		OnMutate:     s.invalidateTorrentCache,
+	})))
 
 	// /healthz 是跨仓库统一探活入口（见 .github/docs/api-contract.md）；/api/ping 保留为别名。
 	r.GET("/healthz", func(c *gin.Context) {

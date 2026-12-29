@@ -258,6 +258,30 @@ func TestAuthMiddleware_WithToken_Bearer(t *testing.T) {
 	}
 }
 
+// /mcp 与 /api/* 共用同一道令牌门禁：不在放行白名单内，无令牌 401、带令牌 200。
+func TestAuthMiddleware_MCPRequiresToken(t *testing.T) {
+	s := setupTestServer(t, "", "secret123")
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	r.Use(s.authMiddleware())
+	r.POST("/mcp", func(c *gin.Context) { c.JSON(200, gin.H{"ok": true}) })
+
+	w := httptest.NewRecorder()
+	req, _ := http.NewRequest("POST", "/mcp", nil)
+	r.ServeHTTP(w, req)
+	if w.Code != 401 {
+		t.Errorf("/mcp without token: expected 401, got %d", w.Code)
+	}
+
+	w = httptest.NewRecorder()
+	req, _ = http.NewRequest("POST", "/mcp", nil)
+	req.Header.Set("Authorization", "Bearer secret123")
+	r.ServeHTTP(w, req)
+	if w.Code != 200 {
+		t.Errorf("/mcp with token: expected 200, got %d", w.Code)
+	}
+}
+
 func TestAuthMiddleware_WithToken_Cookie(t *testing.T) {
 	s := setupTestServer(t, "", "secret123")
 	gin.SetMode(gin.TestMode)

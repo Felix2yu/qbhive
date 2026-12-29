@@ -482,8 +482,33 @@ go build -o qbhive ./cmd/server
 | --- | --- |
 | `QBHIVE_CONFIG` | 配置文件路径（默认 `config.json`；容器内为 `/app/data/config.json`）。留存账本 `archive.jsonl` 跟它同目录，未设此变量时为 `data/archive.jsonl`——**只改 `-config` 参数不改这个变量，账本会落到 `data/` 下** |
 | `QBHIVE_WEB` | 静态资源目录（默认 `web/static`；容器内为 `/app/web/static`） |
-| `QBHIVE_TOKEN` | 设置后 Web UI 需要登录，API 走 Bearer Token / Cookie |
+| `QBHIVE_TOKEN` | 设置后 Web UI 需要登录，API 走 Bearer Token / Cookie（`/mcp` 同门禁） |
+| `QBHIVE_MCP_WRITE` | 设为 `1`/`true` 时向 MCP 暴露写工具（添加/控制/删除任务、RSS 重置、批量重命名与回退）；默认只暴露只读工具 |
 | `TZ` | 时区，例如 `Asia/Shanghai` |
+
+## MCP（AI 客户端接入）
+
+`/mcp` 以 Streamable HTTP（无状态 + JSON 响应）暴露 MCP 服务，供 Claude / Cursor 等 AI 客户端接入（官方 `github.com/modelcontextprotocol/go-sdk`）。
+
+- **鉴权**：与 `/api/*` 共用 `QBHIVE_TOKEN`（`Authorization: Bearer <token>` / Cookie / `?token=`）；未配置令牌时不鉴权（沿用现有行为）。
+- **只读工具（默认可用）**：`torrents_list`、`torrents_stats`、`torrent_get`、`rss_status`、`filemgr_audit`、`filemgr_rename_preview`、`archive_search`、`config_get`（凭据掩码）。
+- **写工具（`QBHIVE_MCP_WRITE=1` 开启）**：`torrent_add`、`torrent_action`、`torrent_set_limit`、`torrent_set_meta`、`torrent_delete`、`rss_force`、`rss_reset`、`filemgr_rename_apply`、`filemgr_rollback`。删除、RSS 重置、批量重命名与回退默认只返回预览（`dryRun: true`），须带 `confirm: true` 才执行。
+- **资源**：`qbhive://torrents/active`、`qbhive://rss/status`、`qbhive://audit/recent`。
+- **提示词**：`triage_stalled`、`cleanup_filenames`、`rss_rule_suggest`。
+
+客户端配置示例（未设 `QBHIVE_TOKEN` 时省略 `headers`）：
+
+```json
+{
+  "mcpServers": {
+    "qbhive": {
+      "type": "http",
+      "url": "http://localhost:8088/mcp",
+      "headers": { "Authorization": "Bearer <QBHIVE_TOKEN>" }
+    }
+  }
+}
+```
 
 ## 使用
 
