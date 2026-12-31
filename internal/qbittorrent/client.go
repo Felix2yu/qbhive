@@ -22,6 +22,9 @@ import (
 // 否则用户重复点击同一个磁链会被当成错误（磁链接管器还会据此回退并拉活 qB 窗口）。
 var ErrTorrentExists = errors.New("任务已存在")
 
+// maxQBResponseBytes 单次 qBittorrent 响应体上限；全量 torrents/info 可达数十 MB。
+const maxQBResponseBytes = 128 << 20
+
 type Client struct {
 	baseURL string
 	user    string
@@ -77,24 +80,21 @@ func (c *Client) do(method, path string, body io.Reader, contentType string) (*h
 // qBittorrent 在 cookie / API key 失效时会返回 200 OK + 类似 "Fails." / "Unauthorized" 这种纯 JSON string 值
 // 这会让我们的 json.Unmarshal(..., &[]models.QBTorrent) 报 "invalid character '"' looking for beginning of value"
 func (c *Client) _looksAuthFailure(resp *http.Response) bool {
-	// 先嗅探 200 字节，同时把完整 body 用 tee 存到 buffer 里，让后续 ReadAll 正常读到
+	// 只嗅探前 200 字节：被读掉的字节用 MultiReader 拼回 Body，
+	// 不把整个响应体（全量快照可达 27MB）读进内存再重放。
 	peek := make([]byte, 200)
 	n, _ := io.ReadFull(resp.Body, peek)
+	orig := resp.Body
+	resp.Body = struct {
+		io.Reader
+		io.Closer
+	}{io.MultiReader(bytes.NewReader(peek[:n]), orig), orig}
 	if n == 0 {
 		return false
 	}
 	sniff := strings.ToLower(string(peek[:n]))
 	// 认证失败特征：以 " 开头（JSON string）且包含 fails / unauthorized / access / forbidden
-	if peek[0] == '"' && (strings.Contains(sniff, "fails") || strings.Contains(sniff, "unauthorized") || strings.Contains(sniff, "access") || strings.Contains(sniff, "forbidden")) {
-		// 把 peek 的内容 + 剩余 body 拼回去
-		rest, _ := io.ReadAll(resp.Body)
-		resp.Body = io.NopCloser(bytes.NewReader(append(peek[:n], rest...)))
-		return true
-	}
-	// 把 peek 拼回去让后续正常 Read
-	rest, _ := io.ReadAll(resp.Body)
-	resp.Body = io.NopCloser(bytes.NewReader(append(peek[:n], rest...)))
-	return false
+	return peek[0] == '"' && (strings.Contains(sniff, "fails") || strings.Contains(sniff, "unauthorized") || strings.Contains(sniff, "access") || strings.Contains(sniff, "forbidden"))
 }
 
 // _doRaw 执行一次 HTTP 请求（含 cookie 自动登录 / 401-403 重登），返回原始 response
@@ -180,7 +180,7 @@ func (c *Client) login() error {
 		return err
 	}
 	defer resp.Body.Close()
-	data, _ := io.ReadAll(resp.Body)
+	data, _ := io.ReadAll(io.LimitReader(resp.Body, maxQBResponseBytes))
 
 	// qB <= 5.2：200 + "Ok." + SID cookie
 	// qB 5.3+：204 + 空 body + QBT_SID_<端口> cookie
@@ -294,7 +294,7 @@ func (c *Client) GetTorrents(params ...string) ([]models.QBTorrent, error) {
 			return nil, nil, err
 		}
 		defer resp.Body.Close()
-		data, err := io.ReadAll(resp.Body)
+		data, err := io.ReadAll(io.LimitReader(resp.Body, maxQBResponseBytes))
 		if err != nil {
 			return nil, nil, err
 		}
@@ -346,7 +346,7 @@ func (c *Client) GetTransferInfo() (*TransferInfo, error) {
 		return nil, err
 	}
 	defer resp.Body.Close()
-	data, err := io.ReadAll(resp.Body)
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxQBResponseBytes))
 	if err != nil {
 		return nil, err
 	}
@@ -423,7 +423,7 @@ func (c *Client) cookieGet(path string) ([]byte, error) {
 		return nil, err
 	}
 	defer resp.Body.Close()
-	data, err := io.ReadAll(resp.Body)
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxQBResponseBytes))
 	if err != nil {
 		return nil, err
 	}
@@ -440,7 +440,7 @@ func (c *Client) GetTorrentFiles(hash string) ([]models.QBFile, error) {
 		return nil, err
 	}
 	defer resp.Body.Close()
-	data, err := io.ReadAll(resp.Body)
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxQBResponseBytes))
 	if err != nil {
 		return nil, err
 	}
@@ -476,7 +476,7 @@ func (c *Client) GetUploadLimit(hash string) (int64, error) {
 		return 0, err
 	}
 	defer resp.Body.Close()
-	data, err := io.ReadAll(resp.Body)
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxQBResponseBytes))
 	if err != nil {
 		return 0, err
 	}
@@ -582,7 +582,7 @@ func (c *Client) DeleteTorrents(hashes []string, deleteFiles bool) error {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		b, _ := io.ReadAll(resp.Body)
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, maxQBResponseBytes))
 		return fmt.Errorf("delete status=%d body=%s", resp.StatusCode, string(b))
 	}
 	return nil
@@ -604,7 +604,7 @@ func (c *Client) SetCategory(hashes []string, category string) error {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		b, _ := io.ReadAll(resp.Body)
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, maxQBResponseBytes))
 		return fmt.Errorf("setCategory status=%d body=%s", resp.StatusCode, string(b))
 	}
 	return nil
@@ -622,7 +622,7 @@ func (c *Client) GetTorrentInfo(hashes []string) ([]models.QBTorrent, error) {
 		return nil, err
 	}
 	defer resp.Body.Close()
-	data, err := io.ReadAll(resp.Body)
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxQBResponseBytes))
 	if err != nil {
 		return nil, err
 	}
@@ -708,7 +708,7 @@ func (c *Client) postTags(endpoint string, hashes, tags []string) error {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		b, _ := io.ReadAll(resp.Body)
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, maxQBResponseBytes))
 		return fmt.Errorf("%s status=%d body=%s", endpoint[strings.LastIndex(endpoint, "/")+1:], resp.StatusCode, string(b))
 	}
 	return nil
@@ -730,7 +730,7 @@ func (c *Client) RenameFile(hash, oldPath, newPath string) error {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		b, _ := io.ReadAll(resp.Body)
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, maxQBResponseBytes))
 		return fmt.Errorf("renameFile status=%d body=%s", resp.StatusCode, string(b))
 	}
 	return nil
@@ -787,7 +787,7 @@ func (c *Client) AddTorrent(torrentData []byte, savePath, category, tags string,
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		b, _ := io.ReadAll(resp.Body)
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, maxQBResponseBytes))
 		logger.Warn.Printf("添加种子失败 status=%d body=%s", resp.StatusCode, string(b))
 	}
 	if uploadLimitKB > 0 {
@@ -825,7 +825,7 @@ func (c *Client) AddTorrentURL(urls, savePath, category, tags string, stopped bo
 		return ErrTorrentExists
 	}
 	if resp.StatusCode != http.StatusOK {
-		b, _ := io.ReadAll(resp.Body)
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, maxQBResponseBytes))
 		return fmt.Errorf("添加链接失败 status=%d body=%s", resp.StatusCode, string(b))
 	}
 	return nil

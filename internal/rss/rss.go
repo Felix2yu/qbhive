@@ -480,6 +480,8 @@ func (e *Engine) Stop() {
 
 func (e *Engine) fetchAll() {
 	c := e.cfg.Get().RSS
+	// 并发上限：feeds 多时不一次性起等量 goroutine（每个都可能在读 feed）
+	sem := make(chan struct{}, 4)
 	var wg sync.WaitGroup
 	for _, feed := range c.Feeds {
 		if !feed.Enabled {
@@ -488,6 +490,8 @@ func (e *Engine) fetchAll() {
 		wg.Add(1)
 		go func(f models.RSSFeed) {
 			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
 			e.fetchFeed(f)
 		}(feed)
 	}
@@ -681,79 +685,130 @@ func (e *Engine) processItem(feed models.RSSFeed, item rssItem) (string, error) 
 //   - 两层组合示例："ManoJob 720p|MrLucky 1080p"
 //     = (ManoJob AND 720p) OR (MrLucky AND 1080p)
 //   - Exclude 同样支持：任一命中则排除
+//
+// compiledRSSRule 缓存按规则内容编译好的正则与已小写的词组，
+// 避免每个条目每条规则都重新 regexp.Compile / ToLower / Split。
+type compiledRSSRule struct {
+	mode    string
+	include *regexp.Regexp
+	exclude *regexp.Regexp
+	incOr   [][]string // keyword: OR 组，每组已小写
+	excOr   [][]string
+}
+
+var (
+	rssRuleCacheMu sync.Mutex
+	rssRuleCache   = make(map[string]*compiledRSSRule)
+)
+
+const rssRuleCacheLimit = 256
+
+func compileRSSRule(rule models.RSSRule) *compiledRSSRule {
+	key := rule.Mode + "\x00" + rule.Include + "\x00" + rule.Exclude
+	rssRuleCacheMu.Lock()
+	if c, ok := rssRuleCache[key]; ok {
+		rssRuleCacheMu.Unlock()
+		return c
+	}
+	rssRuleCacheMu.Unlock()
+
+	c := &compiledRSSRule{mode: rule.Mode}
+	if rule.Mode == "regex" {
+		var err error
+		if rule.Include != "" {
+			if c.include, err = regexp.Compile(rule.Include); err != nil {
+				c.include = nil
+				c.mode = "regex-invalid"
+			}
+		}
+		if rule.Exclude != "" {
+			c.exclude, _ = regexp.Compile(rule.Exclude)
+		}
+	} else {
+		splitOr := func(expr string) [][]string {
+			var out [][]string
+			for _, g := range strings.Split(expr, "|") {
+				g = strings.TrimSpace(g)
+				if g == "" {
+					continue
+				}
+				words := strings.Fields(g)
+				if len(words) == 0 {
+					continue
+				}
+				lowered := make([]string, len(words))
+				for i, w := range words {
+					lowered[i] = strings.ToLower(w)
+				}
+				out = append(out, lowered)
+			}
+			return out
+		}
+		c.incOr = splitOr(rule.Include)
+		c.excOr = splitOr(rule.Exclude)
+	}
+
+	rssRuleCacheMu.Lock()
+	if len(rssRuleCache) >= rssRuleCacheLimit {
+		clear(rssRuleCache)
+	}
+	rssRuleCache[key] = c
+	rssRuleCacheMu.Unlock()
+	return c
+}
+
 func matchRule(rule models.RSSRule, title string) bool {
 	if rule.Include == "" && rule.Exclude == "" {
 		return false
 	}
 	title = strings.ToLower(title)
+	c := compileRSSRule(rule)
 
-	if rule.Mode == "regex" {
-		if rule.Include != "" {
-			re, err := regexp.Compile(rule.Include)
-			if err != nil || !re.MatchString(title) {
-				return false
-			}
+	if c.mode == "regex-invalid" {
+		return false
+	}
+	if c.mode == "regex" {
+		if c.include != nil && !c.include.MatchString(title) {
+			return false
 		}
-		if rule.Exclude != "" {
-			re, err := regexp.Compile(rule.Exclude)
-			if err == nil && re.MatchString(title) {
-				return false
-			}
+		if c.exclude != nil && c.exclude.MatchString(title) {
+			return false
 		}
 		return true
 	}
 
 	// keyword 模式：include 用 "|" 分 OR 组，每组内空格分 AND 子词
-	if rule.Include != "" {
-		groups := strings.Split(rule.Include, "|")
-		orHit := false
-		for _, g := range groups {
-			g = strings.TrimSpace(g)
-			if g == "" {
-				continue
-			}
-			andWords := strings.Fields(g) // 按任意空白切
+	matchAnyGroup := func(groups [][]string) bool {
+		for _, words := range groups {
 			allHit := true
-			for _, w := range andWords {
-				if !strings.Contains(title, strings.ToLower(w)) {
+			for _, w := range words {
+				if !strings.Contains(title, w) {
 					allHit = false
 					break
 				}
 			}
 			if allHit {
-				orHit = true
-				break
+				return true
 			}
 		}
-		if !orHit {
-			return false
-		}
+		return false
 	}
-	if rule.Exclude != "" {
-		groups := strings.Split(rule.Exclude, "|")
-		for _, g := range groups {
-			g = strings.TrimSpace(g)
-			if g == "" {
-				continue
-			}
-			andWords := strings.Fields(g)
-			allHit := true
-			for _, w := range andWords {
-				if !strings.Contains(title, strings.ToLower(w)) {
-					allHit = false
-					break
-				}
-			}
-			if allHit {
-				return false // 任一 OR 组命中 → 整个排除
-			}
-		}
+	if len(c.incOr) > 0 && !matchAnyGroup(c.incOr) {
+		return false
+	}
+	if len(c.excOr) > 0 && matchAnyGroup(c.excOr) {
+		return false
 	}
 	return true
 }
 
+// rssHTTPClient 复用连接池，RSS 抓取不再每次请求新建 http.Client。
+var rssHTTPClient = &http.Client{Timeout: 30 * time.Second}
+
+// maxRSSFeedBytes 单个订阅源响应的读取上限。
+const maxRSSFeedBytes = 16 << 20
+
 func httpGet(target string) ([]byte, error) {
-	client := &http.Client{Timeout: 30 * time.Second}
 	req, err := http.NewRequest("GET", target, nil)
 	if err != nil {
 		return nil, err
@@ -764,7 +819,7 @@ func httpGet(target string) ([]byte, error) {
 		"application/rss+xml, application/xml;q=0.9, text/xml;q=0.8, */*;q=0.7")
 	req.Header.Set("Accept-Language", "en-US,en;q=0.9")
 	req.Header.Set("Cache-Control", "no-cache")
-	resp, err := client.Do(req)
+	resp, err := rssHTTPClient.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -772,7 +827,7 @@ func httpGet(target string) ([]byte, error) {
 	if resp.StatusCode >= 400 {
 		return nil, fmt.Errorf("status %d", resp.StatusCode)
 	}
-	return io.ReadAll(resp.Body)
+	return io.ReadAll(io.LimitReader(resp.Body, maxRSSFeedBytes))
 }
 
 // ForceFetch 用于 API 调用立即触发一次 RSS 拉取

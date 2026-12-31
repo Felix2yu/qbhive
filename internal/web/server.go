@@ -882,8 +882,19 @@ func (s *Server) listTorrents(c *gin.Context) {
 	// stoppedUP / stoppedDL 共用 qB filter="stopped"，拉回后按 state 二次过滤
 	list = applyStateFilter(list, filter)
 
-	// 写缓存
+	// 写缓存：按筛选/排序组合为 key，加容量上限防止长期运行条目无限增长
 	s.tcacheMu.Lock()
+	if len(s.tcache) >= 512 {
+		now := time.Now()
+		for k, ent := range s.tcache {
+			if !now.Before(ent.expiresAt) {
+				delete(s.tcache, k)
+			}
+		}
+		if len(s.tcache) >= 512 {
+			clear(s.tcache)
+		}
+	}
 	s.tcache[cacheKey] = &cacheEntry{
 		data:      list,
 		expiresAt: time.Now().Add(torrentCacheTTL),

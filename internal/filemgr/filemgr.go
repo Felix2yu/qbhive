@@ -1209,18 +1209,26 @@ func (m *Manager) loadCleanState() {
 func (m *Manager) saveCleanState() {
 	m.saveMu.Lock()
 	defer m.saveMu.Unlock()
-	m.mu.Lock()
-	data, err := json.Marshal(m.cleanState)
-	m.mu.Unlock()
-	if err != nil {
-		logger.Warn.Printf("文件管理序列化清理状态失败：%v", err)
-		return
-	}
 	dir := filepath.Dir(m.statePath)
 	_ = os.MkdirAll(dir, 0o755)
 	tmp := m.statePath + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+	f, err := os.Create(tmp)
+	if err != nil {
 		logger.Warn.Printf("文件管理写入清理状态失败：%v", err)
+		return
+	}
+	// 直接流式编码到临时文件，不再先在内存里生成整份 JSON 字节。
+	m.mu.Lock()
+	encErr := json.NewEncoder(f).Encode(m.cleanState)
+	m.mu.Unlock()
+	closeErr := f.Close()
+	if encErr != nil || closeErr != nil {
+		_ = os.Remove(tmp)
+		if encErr != nil {
+			logger.Warn.Printf("文件管理序列化清理状态失败：%v", encErr)
+		} else {
+			logger.Warn.Printf("文件管理写入清理状态失败：%v", closeErr)
+		}
 		return
 	}
 	_ = os.Rename(tmp, m.statePath)

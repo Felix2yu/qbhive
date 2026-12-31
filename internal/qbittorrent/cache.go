@@ -33,7 +33,8 @@ const (
 type TorrentCache struct {
 	mu       sync.RWMutex
 	torrents map[string]models.QBTorrent
-	raw      map[string]json.RawMessage // 保留原始 JSON，增量时按字段合并
+	// 不再保留每个任务的原始 JSON：增量直接反序列化到现有结构体（字段都是标量，
+	// 未出现在补丁里的字段保持原值），省掉与 torrents 等大的第二份常驻数据。
 	stateRaw map[string]json.RawMessage // server_state 的增量同样需要合并
 	stats    TransferInfo
 	ready    bool
@@ -63,7 +64,6 @@ type TorrentCache struct {
 func NewTorrentCache(url, user, pass, apiKey string) *TorrentCache {
 	c := &TorrentCache{
 		torrents: make(map[string]models.QBTorrent),
-		raw:      make(map[string]json.RawMessage),
 		stateRaw: make(map[string]json.RawMessage),
 		stopCh:   make(chan struct{}),
 	}
@@ -97,7 +97,6 @@ func (c *TorrentCache) setCredentialsLocked(url, user, pass, apiKey string) {
 		c.mu.Lock()
 		c.ready = false
 		c.torrents = make(map[string]models.QBTorrent)
-		c.raw = make(map[string]json.RawMessage)
 		c.stateRaw = make(map[string]json.RawMessage)
 		c.stats = TransferInfo{}
 		c.mu.Unlock()
@@ -236,7 +235,6 @@ func (c *TorrentCache) syncFullList(cli *Client, gen uint64, started time.Time) 
 	}
 	c.mu.Lock()
 	c.torrents = next
-	c.raw = make(map[string]json.RawMessage)
 	c.ready = true
 	c.mu.Unlock()
 	c.logFirstSync(len(next), started)
@@ -246,7 +244,6 @@ func (c *TorrentCache) syncFullList(cli *Client, gen uint64, started time.Time) 
 
 func (c *TorrentCache) applyFull(resp *MaindataResponse, started time.Time) {
 	next := make(map[string]models.QBTorrent, len(resp.Torrents))
-	raw := make(map[string]json.RawMessage, len(resp.Torrents))
 	for hash, body := range resp.Torrents {
 		var t models.QBTorrent
 		if err := json.Unmarshal(body, &t); err != nil {
@@ -257,7 +254,6 @@ func (c *TorrentCache) applyFull(resp *MaindataResponse, started time.Time) {
 			t.Hash = hash
 		}
 		next[hash] = t
-		raw[hash] = body
 	}
 	state := mergeState(nil, resp.ServerState)
 	var ti TransferInfo
@@ -265,7 +261,6 @@ func (c *TorrentCache) applyFull(resp *MaindataResponse, started time.Time) {
 
 	c.mu.Lock()
 	c.torrents = next
-	c.raw = raw
 	c.stateRaw = resp.ServerState
 	c.stats = ti
 	c.ready = true
@@ -278,13 +273,10 @@ func (c *TorrentCache) applyDelta(resp *MaindataResponse) {
 	defer c.mu.Unlock()
 
 	for hash, patch := range resp.Torrents {
-		merged, err := mergeJSONObject(c.raw[hash], patch)
-		if err != nil {
-			logger.Warn.Printf("任务快照：合并 %s 增量失败：%v", hash[:min(len(hash), 8)], err)
-			continue
-		}
-		var t models.QBTorrent
-		if err := json.Unmarshal(merged, &t); err != nil {
+		// 增量补丁只含变化字段：直接反序列化进现有结构体，未出现的字段保持原值，
+		// 与 JSON 浅合并等价（QBTorrent 字段全为标量）；新任务则从零值结构体开始。
+		t := c.torrents[hash]
+		if err := json.Unmarshal(patch, &t); err != nil {
 			logger.Warn.Printf("任务快照：解析 %s 增量失败：%v", hash[:min(len(hash), 8)], err)
 			continue
 		}
@@ -292,11 +284,9 @@ func (c *TorrentCache) applyDelta(resp *MaindataResponse) {
 			t.Hash = hash
 		}
 		c.torrents[hash] = t
-		c.raw[hash] = merged
 	}
 	for _, hash := range resp.TorrentsRemoved {
 		delete(c.torrents, hash)
-		delete(c.raw, hash)
 	}
 	if len(resp.ServerState) > 0 {
 		merged := make(map[string]json.RawMessage, len(c.stateRaw)+len(resp.ServerState))
