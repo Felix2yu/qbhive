@@ -3,8 +3,8 @@ module github.com/Felix2yu/qbhive
 go 1.27.1
 
 require (
-	github.com/gin-contrib/static v1.1.11
-	github.com/gin-gonic/gin v1.12.0
+	github.com/gin-contrib/static v1.1.12
+	github.com/gin-gonic/gin v1.13.0
 	github.com/modelcontextprotocol/go-sdk v1.9.1
 	github.com/unraid/apprise-go v0.4.3
 )
