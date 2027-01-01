@@ -1,0 +1,346 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>bundleid</key>
+	<string>com.felix2yu.qbhive.alfred.archive</string>
+	<key>category</key>
+	<string>Tools</string>
+	<key>connections</key>
+	<dict>
+		<key>8C1F5A20-9E3D-4B71-A610-7D42F0B1C001</key>
+		<array>
+			<dict>
+				<key>destinationuid</key>
+				<string>8C1F5A20-9E3D-4B71-A610-7D42F0B1C002</string>
+				<key>modifiers</key>
+				<integer>0</integer>
+				<key>name</key>
+				<string></string>
+			</dict>
+		</array>
+		<key>8C1F5A20-9E3D-4B71-A610-7D42F0B1C011</key>
+		<array>
+			<dict>
+				<key>destinationuid</key>
+				<string>8C1F5A20-9E3D-4B71-A610-7D42F0B1C014</string>
+				<key>modifiers</key>
+				<integer>0</integer>
+				<key>name</key>
+				<string></string>
+			</dict>
+		</array>
+		<key>8C1F5A20-9E3D-4B71-A610-7D42F0B1C012</key>
+		<array>
+			<dict>
+				<key>destinationuid</key>
+				<string>8C1F5A20-9E3D-4B71-A610-7D42F0B1C002</string>
+				<key>modifiers</key>
+				<integer>0</integer>
+				<key>name</key>
+				<string></string>
+			</dict>
+		</array>
+		<key>8C1F5A20-9E3D-4B71-A610-7D42F0B1C013</key>
+		<array>
+			<dict>
+				<key>destinationuid</key>
+				<string>8C1F5A20-9E3D-4B71-A610-7D42F0B1C002</string>
+				<key>modifiers</key>
+				<integer>0</integer>
+				<key>name</key>
+				<string></string>
+			</dict>
+		</array>
+		<key>8C1F5A20-9E3D-4B71-A610-7D42F0B1C014</key>
+		<array>
+			<dict>
+				<key>destinationuid</key>
+				<string>8C1F5A20-9E3D-4B71-A610-7D42F0B1C002</string>
+				<key>modifiers</key>
+				<integer>0</integer>
+				<key>name</key>
+				<string></string>
+			</dict>
+		</array>
+	</dict>
+	<key>creator</key>
+	<string>Felix2yu</string>
+	<key>description</key>
+	<string>QBHive：qba 归档账本 · qbt 活任务（回车进操作菜单）· qbadd 添加磁力 · qbstat 状态速览</string>
+	<key>name</key>
+	<string>QBHive Archive</string>
+	<key>objects</key>
+	<array>
+		<dict>
+			<key>config</key>
+			<dict>
+				<key>alfredfiltersresults</key>
+				<false/>
+				<key>argumenttype</key>
+				<integer>1</integer>
+				<key>keyword</key>
+				<string>qba</string>
+				<key>language</key>
+				<string>/bin/zsh --no-rcs</string>
+				<key>queuedelaycustom</key>
+				<integer>0</integer>
+				<key>runningsubtext</key>
+				<string>正在查询归档历史…</string>
+				<key>script</key>
+				<string>/usr/bin/env python3 ./qb_archive.py filter "{query}"</string>
+				<key>scriptargtype</key>
+				<integer>0</integer>
+				<key>subtext</key>
+				<string>输入关键词；--help 查看全部筛选参数</string>
+				<key>title</key>
+				<string>QBHive 归档历史</string>
+				<key>withspace</key>
+				<true/>
+			</dict>
+			<key>type</key>
+			<string>alfred.workflow.input.scriptfilter</string>
+			<key>uid</key>
+			<string>8C1F5A20-9E3D-4B71-A610-7D42F0B1C001</string>
+			<key>version</key>
+			<integer>3</integer>
+			<key>xpos</key>
+			<integer>50</integer>
+			<key>ypos</key>
+			<integer>250</integer>
+		</dict>
+		<dict>
+			<key>config</key>
+			<dict>
+				<key>concurrently</key>
+				<false/>
+				<key>language</key>
+				<string>/bin/zsh --no-rcs</string>
+				<key>script</key>
+				<string>/usr/bin/env python3 ./qb_archive.py run "{query}"</string>
+				<key>scriptargtype</key>
+				<integer>0</integer>
+			</dict>
+			<key>type</key>
+			<string>alfred.workflow.action.script</string>
+			<key>uid</key>
+			<string>8C1F5A20-9E3D-4B71-A610-7D42F0B1C002</string>
+			<key>version</key>
+			<integer>2</integer>
+			<key>xpos</key>
+			<integer>470</integer>
+			<key>ypos</key>
+			<integer>350</integer>
+		</dict>
+		<dict>
+			<key>config</key>
+			<dict>
+				<key>alfredfiltersresults</key>
+				<false/>
+				<key>argumenttype</key>
+				<integer>1</integer>
+				<key>keyword</key>
+				<string>qbt</string>
+				<key>language</key>
+				<string>/bin/zsh --no-rcs</string>
+				<key>queuedelaycustom</key>
+				<integer>0</integer>
+				<key>runningsubtext</key>
+				<string>正在查询任务…</string>
+				<key>script</key>
+				<string>/usr/bin/env python3 ./qb_archive.py torrents "{query}"</string>
+				<key>scriptargtype</key>
+				<integer>0</integer>
+				<key>subtext</key>
+				<string>搜索全部任务；--dl/--seed/--stop 筛状态；--help 查看操作</string>
+				<key>title</key>
+				<string>QBHive 活任务</string>
+				<key>withspace</key>
+				<true/>
+			</dict>
+			<key>type</key>
+			<string>alfred.workflow.input.scriptfilter</string>
+			<key>uid</key>
+			<string>8C1F5A20-9E3D-4B71-A610-7D42F0B1C011</string>
+			<key>version</key>
+			<integer>3</integer>
+			<key>xpos</key>
+			<integer>50</integer>
+			<key>ypos</key>
+			<integer>620</integer>
+		</dict>
+		<dict>
+			<key>config</key>
+			<dict>
+				<key>alfredfiltersresults</key>
+				<false/>
+				<key>argumenttype</key>
+				<integer>1</integer>
+				<key>keyword</key>
+				<string>qbadd</string>
+				<key>language</key>
+				<string>/bin/zsh --no-rcs</string>
+				<key>queuedelaycustom</key>
+				<integer>0</integer>
+				<key>runningsubtext</key>
+				<string>正在解析链接…</string>
+				<key>script</key>
+				<string>/usr/bin/env python3 ./qb_archive.py add "{query}"</string>
+				<key>scriptargtype</key>
+				<integer>0</integer>
+				<key>subtext</key>
+				<string>输入磁力/种子链接，留空则读取剪贴板；⌘↵ 添加后保持暂停</string>
+				<key>title</key>
+				<string>QBHive 添加任务</string>
+				<key>withspace</key>
+				<true/>
+			</dict>
+			<key>type</key>
+			<string>alfred.workflow.input.scriptfilter</string>
+			<key>uid</key>
+			<string>8C1F5A20-9E3D-4B71-A610-7D42F0B1C012</string>
+			<key>version</key>
+			<integer>3</integer>
+			<key>xpos</key>
+			<integer>50</integer>
+			<key>ypos</key>
+			<integer>430</integer>
+		</dict>
+		<dict>
+			<key>config</key>
+			<dict>
+				<key>alfredfiltersresults</key>
+				<false/>
+				<key>argumenttype</key>
+				<integer>1</integer>
+				<key>keyword</key>
+				<string>qbstat</string>
+				<key>language</key>
+				<string>/bin/zsh --no-rcs</string>
+				<key>queuedelaycustom</key>
+				<integer>0</integer>
+				<key>runningsubtext</key>
+				<string>正在获取状态…</string>
+				<key>script</key>
+				<string>/usr/bin/env python3 ./qb_archive.py stats</string>
+				<key>scriptargtype</key>
+				<integer>0</integer>
+				<key>subtext</key>
+				<string>全局速度、传输/停滞/停止/异常任务计数</string>
+				<key>title</key>
+				<string>QBHive 状态速览</string>
+				<key>withspace</key>
+				<true/>
+			</dict>
+			<key>type</key>
+			<string>alfred.workflow.input.scriptfilter</string>
+			<key>uid</key>
+			<string>8C1F5A20-9E3D-4B71-A610-7D42F0B1C013</string>
+			<key>version</key>
+			<integer>3</integer>
+			<key>xpos</key>
+			<integer>50</integer>
+			<key>ypos</key>
+			<integer>90</integer>
+		</dict>
+		<dict>
+			<key>config</key>
+			<dict>
+				<key>alfredfiltersresults</key>
+				<false/>
+				<key>argumenttype</key>
+				<integer>2</integer>
+				<key>keyword</key>
+				<string></string>
+				<key>language</key>
+				<string>/bin/zsh --no-rcs</string>
+				<key>queuedelaycustom</key>
+				<integer>0</integer>
+				<key>runningsubtext</key>
+				<string>正在打开操作菜单…</string>
+				<key>script</key>
+				<string>/usr/bin/env python3 ./qb_archive.py menu "{query}"</string>
+				<key>scriptargtype</key>
+				<integer>0</integer>
+				<key>subtext</key>
+				<string>选择要执行的操作</string>
+				<key>title</key>
+				<string>QBHive 任务操作</string>
+				<key>withspace</key>
+				<false/>
+			</dict>
+			<key>type</key>
+			<string>alfred.workflow.input.scriptfilter</string>
+			<key>uid</key>
+			<string>8C1F5A20-9E3D-4B71-A610-7D42F0B1C014</string>
+			<key>version</key>
+			<integer>3</integer>
+			<key>xpos</key>
+			<integer>230</integer>
+			<key>ypos</key>
+			<integer>620</integer>
+		</dict>
+	</array>
+	<key>uidata</key>
+	<dict>
+		<key>8C1F5A20-9E3D-4B71-A610-7D42F0B1C001</key>
+		<dict>
+			<key>note</key>
+			<string>qba 归档账本：关键词检索账本，↵ 复制磁链等</string>
+			<key>xpos</key>
+			<real>50.0</real>
+			<key>ypos</key>
+			<real>250.0</real>
+		</dict>
+		<key>8C1F5A20-9E3D-4B71-A610-7D42F0B1C002</key>
+		<dict>
+			<key>note</key>
+			<string>统一执行：复制、开关、删除、添加（tt-* 动作）</string>
+			<key>xpos</key>
+			<real>470.0</real>
+			<key>ypos</key>
+			<real>350.0</real>
+		</dict>
+		<key>8C1F5A20-9E3D-4B71-A610-7D42F0B1C011</key>
+		<dict>
+			<key>note</key>
+			<string>qbt 活任务：搜索/筛选；↵ 进入操作菜单（不直接暂停）</string>
+			<key>xpos</key>
+			<real>50.0</real>
+			<key>ypos</key>
+			<real>620.0</real>
+		</dict>
+		<key>8C1F5A20-9E3D-4B71-A610-7D42F0B1C012</key>
+		<dict>
+			<key>note</key>
+			<string>qbadd 添加：输入或剪贴板磁力/种子链接；⌘↵ 添加后暂停</string>
+			<key>xpos</key>
+			<real>50.0</real>
+			<key>ypos</key>
+			<real>430.0</real>
+		</dict>
+		<key>8C1F5A20-9E3D-4B71-A610-7D42F0B1C013</key>
+		<dict>
+			<key>note</key>
+			<string>qbstat 速览：全局速度与任务计数</string>
+			<key>xpos</key>
+			<real>50.0</real>
+			<key>ypos</key>
+			<real>90.0</real>
+		</dict>
+		<key>8C1F5A20-9E3D-4B71-A610-7D42F0B1C014</key>
+		<dict>
+			<key>note</key>
+			<string>操作菜单：暂停/复制/Finder/校验/移除（qbt 回车进入）</string>
+			<key>xpos</key>
+			<real>230.0</real>
+			<key>ypos</key>
+			<real>620.0</real>
+		</dict>
+	</dict>
+	<key>variablesdontexport</key>
+	<array/>
+	<key>version</key>
+	<integer>2</integer>
+</dict>
+</plist>
