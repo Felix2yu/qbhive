@@ -277,6 +277,26 @@ qB 任务还会带一个实时状态标签（下载 / 做种 / 已完成 / 缺�
 - 依赖 Xcode Command Line Tools（`swiftc`）；App 必须落在 LaunchServices 索引的目录
   （`~/Applications`、`/Applications`），放 `/tmp` 会导致系统报「无法打开该 URL」
 
+### Alfred workflow（macOS）
+
+键盘唤起 qbhive：归档检索、活任务管理、添加磁力、状态速览，全部走同一套 `/api` 接口。
+
+- 安装：双击 `scripts/qbhive-archive.alfredworkflow` 导入 Alfred（源码在 `scripts/alfred-archive/`，
+  改完 `info.plist` / `qb_archive.py` 后重新打包并导入覆盖）
+- 环境变量（Alfred workflow 配置里设）：`QBHIVE_URL`（服务地址，空则读 config 的 `server.listen`）、
+  `QBHIVE_TOKEN`（服务端开了鉴权才需要）；自检：`python3 qb_archive.py doctor`
+
+| Keyword | 功能 |
+| --- | --- |
+| `qba` | 归档账本检索：关键词 / 状态筛选（`--archived`、`--pending`、`--live`…），`--help` 全部参数 |
+| `qbt` | 活任务搜索：名称/分类/标签/hash，`--dl` / `--seed` / `--stop` / `--stall` / `--err` 按状态筛 |
+| `qbadd` | 添加磁力或 http(s) 种子链接；输入框留空自动读剪贴板，⌘↵ 添加后保持暂停 |
+| `qbstat` | 全局状态速览：上下行速度与限速、传输/停滞/停止/异常计数 |
+
+`qbt` 回车进入**操作菜单**（不直接暂停），菜单内可选：暂停/恢复、复制路径、Finder 打开、
+复制磁链/hash、强制校验、移除任务（保留文件 / 连文件删除，均需确认）。
+列表上修饰键可直达：⌘↵ 路径 · ⌥↵ Finder · ⇧↵ 磁链 · ⌃↵ 校验 · ⌘⌥↵ 移除。
+
 ### 其它
 - 亮色 / 暗色 / 跟随系统 三主题
 - 可选 Token 登录鉴权（设置 `QBHIVE_TOKEN` 环境变量即启用）
